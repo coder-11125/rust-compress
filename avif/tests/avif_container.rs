@@ -734,3 +734,9 @@ fn repeated_grid_tile_reference_is_budgeted() {
     assert!(r.is_err(), "budget not enforced");
     assert!(start.elapsed() < Duration::from_secs(5));
 }
+
+/// Found by fuzzing: a sequence whose colour track lists no samples used to panic on the first frame.
+#[test]
+fn sequence_without_samples_is_an_error() {
+    assert!(matches!(rc_avif::decode_animation(&fixture("avif_empty_sequence.avif")), Err(Error::Invalid(_))));
+}

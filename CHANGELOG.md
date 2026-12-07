@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed a panic when decoding an AVIF image sequence whose colour track has no samples (found by fuzzing). The weekly
+  fuzz corpus prune now gets enough time per target to finish.
 - The AVIF encoder is about 41% cheaper in instructions with **byte-identical output**: 396 G to 234 G instructions
   retired on four detailed 640x400 photo crops at two qualities each, and every compressed file is identical to the
   previous encoder's. Three changes: the CDEF strength search filters only the plane it measures and computes block

@@ -187,6 +187,9 @@ pub fn decode_animation(data: &[u8]) -> Result<Animation> {
     };
     let color = seq.color().ok_or_else(|| Error::invalid("image sequence without a colour track"))?;
     let alpha = seq.alpha();
+    if color.samples.is_empty() {
+        return Err(Error::invalid("image sequence without samples"));
+    }
     if let Some(a) = alpha
         && a.samples.len() != color.samples.len()
     {
