@@ -2263,6 +2263,17 @@ impl<C: Coder> TileCoder<'_, C> {
         (dct[(qidx + ddc).clamp(0, 255) as usize] as i32, act[(qidx + dac).clamp(0, 255) as usize] as i32)
     }
 
+    /// The quantization matrix a transform block is coded with, if any.
+    pub(crate) fn quant_matrix(&self, b: &Blk, plane: usize, tx_sz: u8, tx_type: u8) -> Option<&'static [u8]> {
+        let level = self.f.hdr.seg_qm_level[plane][b.segment_id as usize];
+        if !self.f.hdr.quant.using_qmatrix || b.lossless || tx_type >= IDTX || level >= 15 {
+            return None;
+        }
+        let size = (TX_W[tx_sz as usize].min(32) as usize) * (TX_H[tx_sz as usize].min(32) as usize);
+        let offset = super::qm_tables::QM_OFFSET[tx_sz as usize];
+        Some(&super::qm_tables::QM_DATA[level as usize][(plane > 0) as usize][offset..offset + size])
+    }
+
     pub(crate) fn tx_set_intra(&self, tx_sz: u8) -> u8 {
         // 0 = DCT only, 1 = 7-type set, 2 = 5-type set
         let sqr_up = TX_SQR_UP[tx_sz as usize];
@@ -2499,13 +2510,7 @@ impl<C: Coder> TileCoder<'_, C> {
         let (dc_q, ac_q) = self.quant_steps(b, plane);
         let limit = 1i64 << (7 + bit_depth);
         let mut coefs = vec![0i32; tw * th];
-        let qm_level = self.f.hdr.seg_qm_level[plane][b.segment_id as usize];
-        let qm: Option<&[u8]> = if self.f.hdr.quant.using_qmatrix && !b.lossless && tx_type < IDTX && qm_level < 15 {
-            let off = super::qm_tables::QM_OFFSET[tx_sz as usize];
-            Some(&super::qm_tables::QM_DATA[qm_level as usize][(plane > 0) as usize][off..off + cw * ch])
-        } else {
-            None
-        };
+        let qm = self.quant_matrix(b, plane, tx_sz, tx_type);
         let mut nz_rows = 0;
         let mut nz_cols = 0;
         for i in 0..ch {

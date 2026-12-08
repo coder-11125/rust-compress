@@ -15,6 +15,8 @@
   samples differ from libjxl's by at most one level in the cases tested. CMYK files cannot be read.
 - Animations converted to AVIF no longer keep EXIF and XMP unless `--keep-metadata` is given, and `--strip-icc` now
   applies to animations.
+- AVIF files are about 6% smaller at equal SSIMULACRA 2 on photographs (quantization matrices, finer DC and chroma).
+  The same `-q` now gives a slightly larger file of slightly higher quality.
 - Fixed a panic when decoding an AVIF image sequence whose colour track has no samples (found by fuzzing). The weekly
   fuzz corpus prune now gets enough time per target to finish.
 - The AVIF encoder is about 41% cheaper in instructions with **byte-identical output**: 396 G to 234 G instructions

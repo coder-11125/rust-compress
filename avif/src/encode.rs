@@ -47,10 +47,17 @@ fn stream_of(
     qidx: u8,
     effort: u8,
     still: bool,
+    perceptual: bool,
     reference: Option<&Arc<Frame>>,
 ) -> Result<(Av1Stream, Arc<Frame>)> {
-    let params =
-        EncodeParams { base_q_idx: qidx, effort, still, reference: reference.cloned(), ..EncodeParams::default() };
+    let params = EncodeParams {
+        base_q_idx: qidx,
+        effort,
+        still,
+        perceptual,
+        reference: reference.cloned(),
+        ..EncodeParams::default()
+    };
     let e = encode_picture(frame, color, &params)?;
     let level = e.seq.operating_points[0].level;
     let config = Av1Config {
@@ -158,12 +165,12 @@ fn streams_of(
     still: bool,
     reference: Option<(&Arc<Frame>, Option<&Arc<Frame>>)>,
 ) -> Result<Coded> {
-    let (color, color_recon) = stream_of(&p.color, &p.color_cfg, qidx, effort, still, reference.map(|r| r.0))?;
+    let (color, color_recon) = stream_of(&p.color, &p.color_cfg, qidx, effort, still, true, reference.map(|r| r.0))?;
     // Alpha edges matter more than colour detail: code it a little finer.
     let (alpha, alpha_recon) = match &p.alpha {
         Some(a) => {
             let aref = reference.and_then(|r| r.1);
-            let (s, r) = stream_of(a, &p.alpha_cfg, qidx.saturating_sub(qidx / 8).max(4), effort, still, aref)?;
+            let (s, r) = stream_of(a, &p.alpha_cfg, qidx.saturating_sub(qidx / 8).max(4), effort, still, false, aref)?;
             (Some(s), Some(r))
         }
         None => (None, None),

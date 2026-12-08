@@ -49,6 +49,7 @@ pub fn pad_source(fs: &FrameState, src: &super::frame::Frame) -> Vec<Plane> {
 
 /// Quantize forward-transform output (`coefs`, row stride = transform width) into the specification's raster
 /// order, returning the number of coefficients up to the last non-zero one in scan order.
+#[allow(clippy::too_many_arguments)]
 pub fn quantize(
     coefs: &[i32],
     tx_sz: u8,
@@ -56,6 +57,7 @@ pub fn quantize(
     dc_q: i64,
     ac_q: i64,
     round: i64,
+    qm: Option<&[u8]>,
     out: &mut [i32; 1024],
 ) -> usize {
     let tw = TX_W[tx_sz as usize] as usize;
@@ -67,7 +69,10 @@ pub fn quantize(
     for i in 0..ch {
         let (src, dst) = (&coefs[i * tw..i * tw + cw], &mut out[i * cw..(i + 1) * cw]);
         for (j, (&c, o)) in src.iter().zip(dst.iter_mut()).enumerate() {
-            let step = if i == 0 && j == 0 { dc_q } else { ac_q };
+            let mut step = if i == 0 && j == 0 { dc_q } else { ac_q };
+            if let Some(m) = qm {
+                step = (step * m[i * cw + j] as i64 + 16) >> 5;
+            }
             let c = c as i64;
             let (num, den) = (((c.abs() << shift) * 256) + step * round, step * 256);
             // Most coefficients quantize to zero: skip the division. Narrow operands use the cheaper 32-bit one.
@@ -268,7 +273,8 @@ impl<C: Coder> TileCoder<'_, C> {
         let mut best: Option<(f64, u8, usize, u64)> = None;
         for &tx_type in types {
             itx::forward_transform(&residual, tw, tx_sz, tx_type, b.lossless, bit_depth, &mut coefs);
-            let eob = quantize(&coefs, tx_sz, tx_type, dc_q as i64, ac_q as i64, round, &mut cb.quant);
+            let qm = self.quant_matrix(b, plane, tx_sz, tx_type);
+            let eob = quantize(&coefs, tx_sz, tx_type, dc_q as i64, ac_q as i64, round, qm, &mut cb.quant);
             cb.eob = eob;
             cb.tx_type = tx_type;
             let bits = self.txb_cost(b, plane, x, y, tx_sz, &mut cb);
@@ -345,6 +351,9 @@ pub struct EncodeParams {
     pub fixed_bsize: u8,
     pub quant_round: i64,
     pub lambda_scale: f64,
+    /// Quantize for how the picture looks (matrices, finer DC and chroma) rather than for squared error. Off for
+    /// planes that are not looked at, such as alpha.
+    pub perceptual: bool,
     /// Search effort 0..=9 (default 7): 8 and 9 examine every partition, lower values prune the search.
     pub effort: u8,
     /// A single still picture (reduced headers) rather than a frame of a sequence.
@@ -366,8 +375,9 @@ impl Default for EncodeParams {
         EncodeParams {
             base_q_idx: 100,
             fixed_bsize: BLOCK_16X16,
-            quant_round: 96,
-            lambda_scale: 0.09,
+            quant_round: 120,
+            lambda_scale: 0.108,
+            perceptual: true,
             effort: 7,
             still: true,
             intrabc: true,
@@ -570,6 +580,17 @@ fn encode_frame(src: &Frame, color: &ColorConfig, p: &EncodeParams) -> Result<En
     let (cols_log2, rows_log2) = tile_layout(w, h);
     hdr.tile_info = obu_write::uniform_tile_info(&seq, hdr.mi_cols, hdr.mi_rows, cols_log2, rows_log2);
     hdr.quant.base_q_idx = p.base_q_idx;
+    if p.perceptual && p.base_q_idx > 0 {
+        // Finer DC and chroma, paid for by quantization matrices that spend less on fine detail. The matrices are
+        // flatter at higher quality. Chosen by size at equal SSIMULACRA 2 on photographs.
+        hdr.quant.delta_q_y_dc = -8;
+        (hdr.quant.delta_q_u_dc, hdr.quant.delta_q_u_ac) = (-8, -8);
+        (hdr.quant.delta_q_v_dc, hdr.quant.delta_q_v_ac) = (-8, -8);
+        let level = (7 - (i32::from(p.base_q_idx) - 110) * 24 / 256).clamp(0, 14) as u8;
+        hdr.quant.using_qmatrix = true;
+        (hdr.quant.qm_y, hdr.quant.qm_u, hdr.quant.qm_v) = (level, level, level);
+        hdr.seg_qm_level = [[level; 8]; 3];
+    }
     hdr.coded_lossless = p.base_q_idx == 0;
     hdr.all_lossless = hdr.coded_lossless;
     hdr.lossless_array = [p.base_q_idx == 0; 8];
