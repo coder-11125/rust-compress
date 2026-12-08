@@ -18,6 +18,8 @@ pub enum Format {
     Webp,
     /// AVIF (AV1 still picture in a HEIF container).
     Avif,
+    /// JPEG XL.
+    Jxl,
 }
 
 impl Format {
@@ -28,6 +30,7 @@ impl Format {
             "gif" => Some(Format::Gif),
             "webp" => Some(Format::Webp),
             "avif" => Some(Format::Avif),
+            "jxl" => Some(Format::Jxl),
             _ => None,
         }
     }
@@ -43,6 +46,8 @@ impl Format {
             Some(Format::Webp)
         } else if avif::is_avif(data) {
             Some(Format::Avif)
+        } else if data.starts_with(&[0xFF, 0x0A]) || data.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
+            Some(Format::Jxl)
         } else {
             None
         }
@@ -70,6 +75,7 @@ pub fn target_format(cli: &Cli, input: Format) -> Format {
         FormatArg::Webp => Format::Webp,
         FormatArg::Avif => Format::Avif,
         FormatArg::Gif => Format::Gif,
+        FormatArg::Jxl => Format::Jxl,
     }
 }
 
@@ -98,6 +104,7 @@ fn output_path(cli: &Cli, input: &Path, rel: &Path, root: &Path, dir_mode: bool)
         (_, FormatArg::Webp) => "webp".to_string(),
         (_, FormatArg::Avif) => "avif".to_string(),
         (_, FormatArg::Gif) => "gif".to_string(),
+        (_, FormatArg::Jxl) => "jxl".to_string(),
         (None, FormatArg::Keep) => String::new(),
     };
     if cli.in_place {

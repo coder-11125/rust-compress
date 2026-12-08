@@ -1,6 +1,6 @@
 # Fuzzing
 
-Ten libFuzzer targets cover every parser that touches untrusted bytes, plus a differential check of the palette encoder:
+Twelve libFuzzer targets cover every parser that touches untrusted bytes, plus a differential check of the palette encoder:
 
 | target | covers |
 | --- | --- |
@@ -14,6 +14,8 @@ Ten libFuzzer targets cover every parser that touches untrusted bytes, plus a di
 | `avif` | AVIF container, image sequences, and the AV1 decoder behind them |
 | `av1_obu` | a bare AV1 OBU stream, skipping the container (palette streams are in the seed corpus) |
 | `palette_roundtrip` | not a parser: builds a small few-colour picture from the input, encodes it with palette mode forced on, and requires the decoder to reproduce the encoder's reconstruction exactly |
+| `jxl_jpeg` | repacking a JPEG as JPEG XL, including the byte-for-byte rebuild of the original from its parsed description |
+| `jxl_decode` | reading a JPEG XL file or codestream (images up to one megapixel) |
 
 Run one locally (needs nightly and `cargo install cargo-fuzz`):
 

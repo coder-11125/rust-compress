@@ -1,0 +1,15 @@
+[package]
+name = "rc-jxl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "JPEG XL decoder and encoder: lossless, lossy, and JPEG repacking"
+
+[dependencies]
+rc-core.workspace = true
+rc-jpeg = { workspace = true }
+rayon.workspace = true
+
+[lints]
+workspace = true

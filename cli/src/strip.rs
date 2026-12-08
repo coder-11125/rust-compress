@@ -21,7 +21,7 @@ pub fn descriptive_metadata(data: &[u8], format: Format) -> Option<Vec<u8>> {
         Format::Png => png(data),
         Format::Jpeg => jpeg(data),
         Format::Webp => webp(data),
-        Format::Gif | Format::Avif => None,
+        Format::Gif | Format::Avif | Format::Jxl => None,
     }?;
     (stripped.len() < data.len()).then_some(stripped)
 }

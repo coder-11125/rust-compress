@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Experimental JPEG XL (`-f jxl`, new `rc-jxl` crate), checked against libjxl. Lossless stills and
+  animations (8 and 16 bit, grey or RGB, with or without alpha, ICC profiles; EXIF and XMP with `--keep-metadata`): on
+  eight photographs 23% smaller than optimized PNG from Pillow and 5% larger than libjxl's lossless default. JPEGs are
+  repacked without decoding to pixels, 16-18% smaller on those photographs (libjxl: 16-21%), and with `--keep-metadata`
+  the original file can be recovered byte for byte. `--lossy` writes
+  stills and animations with exact transparency and matrix ICC profiles, and accepts quality targets for stills: at equal
+  SSIMULACRA 2 scores on eight 640-pixel photographs, 37% smaller than JPEG from Pillow and 1-10% smaller than libjxl's
+  default effort. `.jxl` files can be
+  read, lossless and lossy (including repacked JPEGs), and with the format's frame features
+  (progressive passes, patches, splines, noise, upsampling, layers, squeeze); on files written by libjxl the decoded
+  samples differ from libjxl's by at most one level in the cases tested. CMYK files cannot be read.
+- Animations converted to AVIF no longer keep EXIF and XMP unless `--keep-metadata` is given, and `--strip-icc` now
+  applies to animations.
 - Fixed a panic when decoding an AVIF image sequence whose colour track has no samples (found by fuzzing). The weekly
   fuzz corpus prune now gets enough time per target to finish.
 - The AVIF encoder is about 41% cheaper in instructions with **byte-identical output**: 396 G to 234 G instructions

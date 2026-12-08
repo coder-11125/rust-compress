@@ -165,6 +165,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-jxl"
+version = "0.3.0"
+dependencies = [
+ "rayon",
+ "rc-core",
+ "rc-jpeg",
+]
+
+[[package]]
 name = "rc-png"
 version = "0.3.0"
 dependencies = [
@@ -191,6 +200,7 @@ dependencies = [
  "rc-deflate",
  "rc-gif",
  "rc-jpeg",
+ "rc-jxl",
  "rc-png",
  "rc-webp",
 ]

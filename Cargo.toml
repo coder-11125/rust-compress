@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "deflate", "png", "jpeg", "webp", "gif", "avif", "cli", "testutil"]
+members = ["core", "deflate", "png", "jpeg", "webp", "gif", "avif", "jxl", "cli", "testutil"]
 
 [workspace.package]
 version = "0.3.0"
@@ -13,6 +13,7 @@ authors = []
 rc-core = { path = "core" }
 rc-deflate = { path = "deflate" }
 rc-png = { path = "png" }
+rc-jxl = { path = "jxl" }
 rc-jpeg = { path = "jpeg" }
 rc-webp = { path = "webp" }
 rc-gif = { path = "gif" }

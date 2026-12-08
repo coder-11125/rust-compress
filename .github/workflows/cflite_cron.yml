@@ -19,6 +19,6 @@ jobs:
         uses: google/clusterfuzzlite/actions/run_fuzzers@v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          # Split across the ten targets: each merge may take up to 30 minutes and ends as soon as it is done.
+          # Split across the twelve targets: each merge may take up to 27 minutes and ends as soon as it is done.
           fuzz-seconds: 18000
           mode: prune

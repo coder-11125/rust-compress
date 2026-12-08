@@ -16,6 +16,7 @@ rc-jpeg = { path = "../jpeg" }
 rc-webp = { path = "../webp" }
 rc-gif = { path = "../gif" }
 rc-avif = { path = "../avif" }
+rc-jxl = { path = "../jxl" }
 
 # Kept out of the main workspace so `cargo build --workspace --locked` never needs libfuzzer-sys.
 [workspace]
@@ -92,6 +93,20 @@ bench = false
 [[bin]]
 name = "palette_roundtrip"
 path = "fuzz_targets/palette_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jxl_jpeg"
+path = "fuzz_targets/jxl_jpeg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jxl_decode"
+path = "fuzz_targets/jxl_decode.rs"
 test = false
 doc = false
 bench = false

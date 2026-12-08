@@ -89,6 +89,9 @@ fn header_size(d: &[u8]) -> Option<(u64, u64)> {
         }
         return None;
     }
+    if let Ok((w, h)) = rc_jxl::dimensions(d) {
+        return Some((u64::from(w) * u64::from(h), 24));
+    }
     if d.starts_with(b"GIF8") {
         let w = u16::from_le_bytes(d.get(6..8)?.try_into().ok()?) as u64;
         let h = u16::from_le_bytes(d.get(8..10)?.try_into().ok()?) as u64;

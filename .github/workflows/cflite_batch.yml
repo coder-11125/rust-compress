@@ -28,7 +28,7 @@ jobs:
         uses: google/clusterfuzzlite/actions/run_fuzzers@v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          # Split across the ten targets, so about 27 minutes each.
+          # Split across the twelve targets, so about 25 minutes each.
           fuzz-seconds: 16200
           mode: batch
           sanitizer: ${{ matrix.sanitizer }}

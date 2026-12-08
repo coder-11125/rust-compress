@@ -279,6 +279,10 @@ fn decode(data: &[u8], fmt: Format) -> Result<Image> {
         Format::Avif => avif::decode(data),
         // The orientation is baked into the pixels, so the tag must not rotate them a second time.
         Format::Jpeg => Ok(upright(jpeg::decode::decode(data)?, jpeg::decode::exif_orientation(data))),
+        Format::Jxl => Ok(match rc_jxl::decode(data)? {
+            rc_jxl::Decoded::Still(img) => img,
+            rc_jxl::Decoded::Animation(mut anim) => anim.frames.swap_remove(0).image,
+        }),
     }
 }
 
@@ -414,6 +418,24 @@ fn jpeg_to_jpeg(data: &[u8], cli: &Cli) -> Result<Encoded> {
     Ok(encoded.resized(resized))
 }
 
+/// JPEG -> JPEG XL without decoding to pixels: the same coefficients, so nothing is lost and the file gets smaller.
+fn jpeg_to_jxl(data: &[u8], cli: &Cli) -> Result<Encoded> {
+    if target(cli).is_some() {
+        return Err(Error::unsupported("JPEG XL output has no quality target"));
+    }
+    let (bytes, note) = if cli.keep_metadata {
+        if cli.strip_icc {
+            return Err(Error::unsupported("--strip-icc cannot keep the original JPEG recoverable"));
+        }
+        (rc_jxl::encode_jpeg_reversible(data)?, "original JPEG recoverable")
+    } else {
+        let mut coefs = jpeg::decode::parse(data)?.into_coefs()?;
+        apply_metadata_policy(&mut coefs.meta, cli);
+        (rc_jxl::encode_jpeg(&coefs, jpeg::decode::exif_orientation(data))?, "JPEG coefficients carried over")
+    };
+    Ok(Encoded { bytes, note: Some(note.into()), forced: false })
+}
+
 fn png_opts(cli: &Cli) -> png::encode::EncodeOptions {
     png::encode::EncodeOptions { level: cli.effort(7) as u32, clean_alpha: !cli.keep_hidden_pixels }
 }
@@ -547,6 +569,33 @@ fn encode(img: &Image, fmt: Format, cli: &Cli) -> Result<Encoded> {
             if img.depth == 16 && opts.bit_depth == 8 {
                 encoded.note = Some("16-bit reduced to 8-bit".into());
             }
+            Ok(encoded)
+        }
+        Format::Jxl => {
+            let Some(t) = target(cli) else {
+                if cli.lossy {
+                    return Ok(rc_jxl::encode_lossy(img, cli.quality)?.into());
+                }
+                return Ok(rc_jxl::encode_lossless(img)?.into());
+            };
+            if !cli.lossy {
+                return Err(Error::unsupported("a quality target needs --lossy for JPEG XL output"));
+            }
+            let (q, note) = if let Target::Size(limit) = t {
+                let q = bisect_size(1, 100, limit, |q| Ok(rc_jxl::encode_lossy(img, q as u8)?.len() as u64))?;
+                (q, format!("q{q}, size target"))
+            } else {
+                let reference = rgba8(img);
+                let (q, s) = bisect_score(1, 100, target_value(t), |q| {
+                    let rc_jxl::Decoded::Still(back) = rc_jxl::decode(&rc_jxl::encode_lossy(img, q as u8)?)? else {
+                        return Err(Error::invalid("expected a still picture"));
+                    };
+                    score(&reference, &rgba8(&back), t)
+                })?;
+                (q, format!("q{q}, {} {:.4}", metric_name(t), s))
+            };
+            let mut encoded: Encoded = rc_jxl::encode_lossy(img, q as u8)?.into();
+            encoded.note = Some(note);
             Ok(encoded)
         }
         Format::Gif => {
@@ -716,7 +765,7 @@ fn run(job: &Job, cli: &Cli, data: &[u8], guard: Option<&Snapshot>) -> Result<(S
     if let Some(note) = untouchable {
         return keep_original(job, cli, data, in_fmt, Some(note.into()), guard);
     }
-    let animation = if matches!(out_fmt, Format::Avif | Format::Gif | Format::Webp | Format::Png) {
+    let animation = if matches!(out_fmt, Format::Avif | Format::Gif | Format::Webp | Format::Png | Format::Jxl) {
         decode_animation(data, in_fmt)?
     } else {
         None
@@ -732,6 +781,8 @@ fn run(job: &Job, cli: &Cli, data: &[u8], guard: Option<&Snapshot>) -> Result<(S
         }
     } else if in_fmt == Format::Jpeg && out_fmt == Format::Jpeg {
         jpeg_to_jpeg(data, cli)?
+    } else if in_fmt == Format::Jpeg && out_fmt == Format::Jxl && cli.resize.is_none() && !cli.lossy {
+        jpeg_to_jxl(data, cli)?
     } else {
         let mut img = decode(data, in_fmt)?;
         apply_metadata_policy(&mut img.meta, cli);
@@ -761,6 +812,10 @@ fn decode_animation(data: &[u8], fmt: Format) -> Result<Option<Animation>> {
         Format::Webp if webp::unsupported_reason(data) == Some("animated WebP") => Some(webp::decode_animation(data)?),
         Format::Png if png::is_animated(data) => Some(png::apng::decode_animation(data)?),
         Format::Avif => Some(avif::decode_animation(data)?),
+        Format::Jxl => match rc_jxl::decode(data)? {
+            rc_jxl::Decoded::Animation(anim) => Some(anim),
+            rc_jxl::Decoded::Still(_) => None,
+        },
         _ => None,
     };
     Ok(anim.filter(|a| a.frames.len() > 1))
@@ -781,6 +836,10 @@ fn gif_options(cli: &Cli) -> gif::EncodeOptions {
 /// Encode an animation as an animated AVIF, WebP or GIF, resizing every frame when asked. `None` means the
 /// original GIF should be kept: its frames do not fit one palette and re-quantizing them is lossy.
 fn animation_to(mut anim: Animation, in_fmt: Format, out_fmt: Format, cli: &Cli) -> Result<Option<Encoded>> {
+    // Frames carry their source's metadata, which some encoders write out.
+    for f in &mut anim.frames {
+        apply_metadata_policy(&mut f.image.meta, cli);
+    }
     let mut resized = None;
     if cli.resize.is_some() {
         for f in &mut anim.frames {
@@ -831,8 +890,20 @@ fn animation_to(mut anim: Animation, in_fmt: Format, out_fmt: Format, cli: &Cli)
             }
             gif::encode_animation(&anim, &opts)?.into()
         }
+        Format::Jxl => {
+            if target(cli).is_some() {
+                return Err(Error::unsupported("JPEG XL animations have no quality target"));
+            }
+            let mut e: Encoded = if cli.lossy {
+                rc_jxl::encode_lossy_animation(&anim, cli.quality)?.into()
+            } else {
+                rc_jxl::encode_animation(&anim)?.into()
+            };
+            e.forced = true;
+            e
+        }
         Format::Jpeg => {
-            return Err(Error::unsupported("animations can be written as AVIF, WebP, GIF or PNG"));
+            return Err(Error::unsupported("animations can be written as AVIF, WebP, GIF, PNG or JPEG XL"));
         }
     };
     encoded.note = Some(format!("{n} frames"));
