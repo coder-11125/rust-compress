@@ -5,10 +5,10 @@ use crate::ans::{Coder, Histogram, Tokens};
 use crate::decode::transform::{SHAPE, natural_order};
 use crate::decode::vardct::{frequency_context, nonzero_context};
 use crate::entropy::{self, ALPHABET, Tree, tokenize};
-use crate::finish;
 use crate::predict::{self, Predictor};
 use crate::vardct::{AC_CONTEXTS, BLOCK_CONTEXTS, Channel, DENSITY_CONTEXTS, GROUP, LF_GROUP, NONZERO_BUCKETS};
 use crate::vardct::{DC_CONTEXT, DC_THRESHOLDS, cluster, dc_tokens, pack_signed, stream_header};
+use crate::{Filter, finish};
 use rayon::prelude::*;
 use rc_core::error::Result;
 use rc_core::util::bitio::LsbWriter;
@@ -58,7 +58,7 @@ fn tree(lf_groups: usize) -> Tree {
 }
 
 /// The chroma-from-luma maps, transforms, quantizers and sharpness of the DC group at `(x0, y0)`.
-fn metadata_tokens(a: &Analysis, (x0, y0): (usize, usize), (w, h): (usize, usize)) -> (usize, Tokens) {
+fn metadata_tokens(a: &Analysis, (x0, y0): (usize, usize), (w, h): (usize, usize), sharpness: i32) -> (usize, Tokens) {
     let mut tokens = Vec::new();
     let mut put = |context: usize, v: i32| tokens.push((context as u16, tokenize(pack_signed(v))));
     let tiles_across = a.width.div_ceil(8);
@@ -93,7 +93,7 @@ fn metadata_tokens(a: &Analysis, (x0, y0): (usize, usize), (w, h): (usize, usize
         previous = a.quant[b] - 1;
     }
     for _ in 0..w * h {
-        put(SHARPNESS, 0);
+        put(SHARPNESS, sharpness);
     }
     (first.len(), tokens)
 }
@@ -169,7 +169,7 @@ fn u32_field(out: &mut LsbWriter, v: u32, forms: [(u32, u32); 4]) {
 }
 
 /// `animation` is the frame's duration in milliseconds and whether it is the last.
-fn frame_header(out: &mut LsbWriter, alpha: bool, animation: Option<(u32, bool)>) {
+fn frame_header(out: &mut LsbWriter, alpha: bool, animation: Option<(u32, bool)>, filter: Filter) {
     out.put(0, 1); // not all default
     out.put(0, 2); // regular frame
     out.put(0, 1); // VarDCT
@@ -187,11 +187,11 @@ fn frame_header(out: &mut LsbWriter, alpha: bool, animation: Option<(u32, bool)>
     if alpha {
         out.put(0, 2);
     }
-    crate::frame_end(out, animation);
+    crate::frame_end(out, animation, filter);
 }
 
 /// One lossy frame, starting on a byte boundary.
-pub fn frame(a: &Analysis, alpha: Option<&Alpha>, animation: Option<(u32, bool)>) -> Result<Vec<u8>> {
+pub fn frame(a: &Analysis, alpha: Option<&Alpha>, animation: Option<(u32, bool)>, filter: Filter) -> Result<Vec<u8>> {
     let (bw, bh) = (a.width, a.height);
     let grid = |dim: usize| -> Vec<((usize, usize), (usize, usize))> {
         let across = bw.div_ceil(dim);
@@ -203,6 +203,8 @@ pub fn frame(a: &Analysis, alpha: Option<&Alpha>, animation: Option<(u32, bool)>
             .collect()
     };
     let (groups, lf) = (grid(GROUP), grid(LF_GROUP));
+    // The edge-preserving filter, when on, works at a middling strength everywhere.
+    let sharpness = if filter.epf > 0 { 4 } else { 0 };
 
     let channels: [Channel; 3] = std::array::from_fn(|c| Channel {
         w: bw,
@@ -220,7 +222,7 @@ pub fn frame(a: &Analysis, alpha: Option<&Alpha>, animation: Option<(u32, bool)>
             tokens.into_iter().map(|(c, t)| (c - DC_CONTEXT as u16 + DC as u16, t)).collect()
         })
         .collect();
-    let metadata: Vec<(usize, Tokens)> = lf.iter().map(|&(o, s)| metadata_tokens(a, o, s)).collect();
+    let metadata: Vec<(usize, Tokens)> = lf.iter().map(|&(o, s)| metadata_tokens(a, o, s, sharpness)).collect();
 
     let orders: Vec<Vec<u32>> = {
         let mut used = [false; 27];
@@ -323,6 +325,6 @@ pub fn frame(a: &Analysis, alpha: Option<&Alpha>, animation: Option<(u32, bool)>
     };
 
     let mut out = LsbWriter::new();
-    frame_header(&mut out, alpha.is_some(), animation);
+    frame_header(&mut out, alpha.is_some(), animation, filter);
     finish(out, &sections)
 }

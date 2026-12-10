@@ -242,6 +242,14 @@ impl Output {
     }
 }
 
+/// A profile's `curv` or `para` curve as evenly spaced samples of its output, from input 0 to input 1.
+pub(super) fn sampled_curve(t: &[u8]) -> Option<Vec<f32>> {
+    match inverse_curve(t)? {
+        Curve::Inverse(table) => Some(table),
+        Curve::Function(_) => None,
+    }
+}
+
 /// Sample a profile's `curv` or `para` curve so that it can be inverted.
 fn inverse_curve(t: &[u8]) -> Option<Curve> {
     const SAMPLES: usize = 4096;

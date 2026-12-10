@@ -4,7 +4,7 @@
 use crate::analysis::analyse;
 use crate::decode::profile::Output;
 use crate::varblocks::{self, Alpha};
-use crate::{Header, codestream_start, with_metadata};
+use crate::{Filter, Header, codestream_start, with_metadata};
 use rc_core::animation::Animation;
 use rc_core::error::{Error, Result};
 use rc_core::image::Image;
@@ -93,9 +93,13 @@ fn header(img: &Image, alpha: bool, animation: Option<bool>) -> Header<'_> {
     Header { alpha, animation, xyb: true, ..Header::of(img) }
 }
 
+/// One round of the edge-preserving filter, at medium strength: measured against libjxl at equal SSIMULACRA 2 it makes
+/// files 0.6% smaller on photographs, where more rounds or Gaborish (even with its blur pre-compensated) made them larger.
+const FILTER: Filter = Filter { gaborish: false, epf: 1 };
+
 fn frame(img: &Image, quality: u8, alpha: Option<&Alpha>, animation: Option<(u32, bool)>) -> Result<Vec<u8>> {
     let analysis = analyse(&xyb(img)?, img.width as usize, img.height as usize, distance(quality))?;
-    varblocks::frame(&analysis, alpha, animation)
+    varblocks::frame(&analysis, alpha, animation, FILTER)
 }
 
 /// Encode `img` lossily, with transparency kept exactly. `quality` runs from 1 to 100 as for the other formats.

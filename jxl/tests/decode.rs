@@ -162,6 +162,42 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!("{}/../fixtures/libjxl_{name}.jxl", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
+/// EXIF and XMP stored in Brotli-compressed `brob` boxes are read like plain ones.
+#[test]
+fn reads_compressed_metadata() {
+    let image = still(&fixture("brob"));
+    let expected: Vec<u8> = (0..8 * 8 * 3).map(|i| ((i / 3 % 8) * 30 + (i / 24) * 3 + (i % 3) * 50) as u8).collect();
+    assert_eq!(image.data, expected);
+    let xmp = String::from_utf8(image.meta.xmp.clone().unwrap()).unwrap();
+    assert!(xmp.contains("<dc:title>Brotli compressed metadata</dc:title>"), "{xmp}");
+    let exif = image.meta.exif.clone().unwrap();
+    assert!(exif.windows(9).any(|w| w == b"brob test"));
+}
+
+/// A CMYK picture with its own profile comes out as sRGB, by the profile's table. The expected colours are what lcms2
+/// makes of the same inks (a plain `(1 - c) * (1 - k)` would be up to 13 levels off).
+#[test]
+fn converts_cmyk_through_the_profile() {
+    let image = still(&fixture("cmyk"));
+    assert_eq!((image.width, image.height, image.color, image.depth), (24, 24, ColorType::Rgb, 8));
+    assert!(image.meta.icc.is_none());
+    for (x, y, rgb) in [
+        (0, 0, [255, 255, 255]),
+        (23, 0, [2, 93, 52]),
+        (0, 23, [255, 4, 140]),
+        (23, 23, [10, 3, 29]),
+        (12, 5, [102, 163, 138]),
+        (5, 12, [201, 124, 170]),
+        (20, 3, [25, 119, 76]),
+    ] {
+        let at = (y * 24 + x) * 3;
+        for c in 0..3 {
+            let got = i32::from(image.data[at + c]);
+            assert!((got - rgb[c]).abs() <= 2, "({x}, {y}) channel {c}: {got} against {}", rgb[c]);
+        }
+    }
+}
+
 /// The 300 by 270 picture behind most of the libjxl fixtures.
 fn original() -> Vec<u8> {
     (0..300 * 270 * 3)
@@ -238,6 +274,8 @@ fn damaged_files_do_not_panic() {
         fixture("patches"),
         fixture("float"),
         fixture("p3_pq"),
+        fixture("brob"),
+        fixture("cmyk"),
     ];
     for data in &files {
         for cut in 0..data.len().min(200) {

@@ -7,6 +7,8 @@
 
 mod analysis;
 mod ans;
+#[doc(hidden)]
+pub mod brotli;
 mod decode;
 mod entropy;
 mod icc;
@@ -347,11 +349,23 @@ fn frame_header(out: &mut LsbWriter, alpha: bool, animation: Option<(u32, bool)>
     if alpha {
         out.put(0, 2);
     }
-    frame_end(out, animation);
+    frame_end(out, animation, Filter::NONE);
 }
 
-/// What ends every frame header written here: timing, and no filters or extensions.
-fn frame_end(out: &mut LsbWriter, animation: Option<(u32, bool)>) {
+/// The loop filters a frame header asks the decoder for.
+#[derive(Clone, Copy)]
+pub(crate) struct Filter {
+    pub gaborish: bool,
+    /// Rounds of the edge-preserving filter, 0 to 3.
+    pub epf: u32,
+}
+
+impl Filter {
+    pub const NONE: Filter = Filter { gaborish: false, epf: 0 };
+}
+
+/// What ends every frame header written here: timing, the loop filters, and no extensions.
+fn frame_end(out: &mut LsbWriter, animation: Option<(u32, bool)>, filter: Filter) {
     let last = animation.is_none_or(|(_, last)| last);
     if let Some((duration, _)) = animation {
         match duration {
@@ -371,10 +385,20 @@ fn frame_end(out: &mut LsbWriter, animation: Option<(u32, bool)>) {
         out.put(0, 2); // not kept as a reference
     }
     out.put(0, 2); // no name
-    out.put(0, 1); // loop filter: not all default
-    out.put(0, 1); // no Gaborish
-    out.put(0, 2); // no edge-preserving filter
-    out.put(0, 2); // no loop filter extensions
+    if filter.gaborish && filter.epf == 2 {
+        out.put(1, 1); // loop filter: all default
+    } else {
+        out.put(0, 1);
+        out.put(u32::from(filter.gaborish), 1);
+        if filter.gaborish {
+            out.put(0, 1); // default weights
+        }
+        out.put(filter.epf, 2);
+        if filter.epf > 0 {
+            out.put(0, 3); // default sharpness, channel scales and sigma
+        }
+        out.put(0, 2); // no loop filter extensions
+    }
     out.put(0, 2); // no frame header extensions
 }
 

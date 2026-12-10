@@ -1,5 +1,6 @@
 //! The image header, the colour profile and frame headers.
 
+use super::cmyk::Cmyk;
 use super::entropy::{Bits, Code, Reader, corrupt};
 use super::filters::LoopFilter;
 use super::profile::{self, Output, SRGB_PRIMARIES, Space, Transfer};
@@ -50,6 +51,8 @@ pub struct Extra {
     pub dim_shift: u32,
     /// Whether colour samples are already multiplied by this alpha.
     pub premultiplied: bool,
+    /// The black ink of a CMYK picture, whose colour channels are cyan, magenta and yellow.
+    pub black: bool,
 }
 
 pub struct ImageHeader {
@@ -62,6 +65,8 @@ pub struct ImageHeader {
     /// Whether the animation, if there is one, repeats forever; and its ticks per second as a fraction.
     pub animation: Option<(bool, u32, u32)>,
     pub icc: Option<Vec<u8>>,
+    /// How to turn the colour channels and the black channel into RGB, for CMYK.
+    pub cmyk: Option<Cmyk>,
     pub gamma: Option<u32>,
     pub cicp: Option<[u8; 4]>,
     /// The colour space XYB is decoded into.
@@ -247,7 +252,8 @@ impl ImageHeader {
         }
         for _ in 0..extra {
             let depth = Depth { bits: 8, exponent: 0 };
-            let mut channel = Extra { alpha: true, depth, spot: None, dim_shift: 0, premultiplied: false };
+            let mut channel =
+                Extra { alpha: true, depth, spot: None, dim_shift: 0, premultiplied: false, black: false };
             if !br.bool() {
                 let kind = enumeration(br);
                 channel.depth = bit_depth(br)?;
@@ -260,8 +266,7 @@ impl ImageHeader {
                 match kind {
                     0 => channel.premultiplied = br.bool(),
                     2 => channel.spot = Some([half(br)?, half(br)?, half(br)?, half(br)?]),
-                    // Black ink needs a colour management system to turn into anything else.
-                    4 => return Err(unsupported("a black (CMYK) channel")),
+                    4 => channel.black = true,
                     5 => {
                         br.u32([(1, 0), (0, 2), (3, 4), (19, 8)]);
                     }
@@ -361,6 +366,7 @@ impl ImageHeader {
             extra: Vec::new(),
             animation: None,
             icc: None,
+            cmyk: None,
             gamma: None,
             cicp: None,
             output: Output::srgb(),
@@ -405,6 +411,9 @@ impl ImageHeader {
         if let Some(colour) = described {
             if colour.want_icc {
                 let profile = icc(br)?;
+                if h.extra.iter().any(|e| e.black) {
+                    h.cmyk = Some(Cmyk::new(&profile));
+                }
                 // A profile that cannot be followed leaves XYB pictures in sRGB, which needs no profile.
                 match Output::profile(&profile, h.gray).filter(|_| h.xyb) {
                     Some(output) => (h.output, h.icc) = (output, Some(profile)),
@@ -414,6 +423,9 @@ impl ImageHeader {
             } else {
                 h.describe(&colour.space)?;
             }
+        }
+        if h.cmyk.is_none() && h.extra.iter().any(|e| e.black) {
+            h.cmyk = Some(Cmyk::plain());
         }
         br.align();
         br.check()?;

@@ -1,6 +1,7 @@
 //! Reading JPEG XL: lossless (Modular) and lossy (VarDCT) frames, stills and animations. Features not handled yet are
 //! reported as unsupported.
 
+mod cmyk;
 mod colour;
 mod entropy;
 mod features;
@@ -18,6 +19,7 @@ mod tables;
 pub(crate) mod transform;
 pub(crate) mod vardct;
 
+use crate::brotli;
 use entropy::{Bits, corrupt};
 use features::{Frame, Reference, References};
 use header::{FrameHeader, ImageHeader};
@@ -36,6 +38,19 @@ struct Contents {
     stream: Vec<u8>,
     exif: Option<Vec<u8>>,
     xmp: Option<Vec<u8>>,
+}
+
+/// The most a compressed metadata box may expand to.
+const MAX_METADATA: usize = 1 << 26;
+
+/// Remember the contents of an EXIF or XMP box.
+fn keep_metadata(kind: &[u8], body: Vec<u8>, exif: &mut Option<Vec<u8>>, xmp: &mut Option<Vec<u8>>) {
+    match kind {
+        // A 4-byte offset precedes the TIFF header.
+        b"Exif" => *exif = body.get(4..).map(<[u8]>::to_vec),
+        b"xml " => *xmp = Some(body),
+        _ => {}
+    }
 }
 
 /// The codestream of `data`, which is either one already or a container holding one (possibly in parts).
@@ -62,10 +77,15 @@ fn codestream(data: &[u8]) -> Result<Contents> {
         match kind {
             b"jxlc" => stream.extend_from_slice(body),
             b"jxlp" => stream.extend_from_slice(body.get(4..).ok_or_else(corrupt)?),
-            // A 4-byte offset precedes the TIFF header.
-            b"Exif" => exif = body.get(4..).map(<[u8]>::to_vec),
-            b"xml " => xmp = Some(body.to_vec()),
-            _ => {}
+            b"brob" => {
+                // The real type, then the box's contents compressed with Brotli. Metadata that cannot be read is dropped.
+                if let Some((real, packed)) = body.split_first_chunk::<4>()
+                    && let Ok(inner) = brotli::decompress(packed, MAX_METADATA)
+                {
+                    keep_metadata(real, inner, &mut exif, &mut xmp);
+                }
+            }
+            _ => keep_metadata(kind, body.to_vec(), &mut exif, &mut xmp),
         }
         at = end;
     }
@@ -106,7 +126,13 @@ fn to_image(canvas: &Frame, header: &ImageHeader) -> Result<Image> {
             data.push(v as u8);
         }
     };
+    // CMYK pictures are converted to sRGB; the profile that described the inks no longer applies.
+    let black = header.extra.iter().position(|e| e.black).zip(header.cmyk.as_ref()).filter(|_| canvas.colours == 3);
     for i in 0..area {
+        let rgb = black.map(|(k, cmyk)| {
+            let ink = |c: usize| canvas.planes[c][i];
+            cmyk.to_srgb([ink(0), ink(1), ink(2), canvas.planes[canvas.colours + k][i]])
+        });
         let alpha = alpha.map(|a| (a, canvas.planes[canvas.colours + a][i]));
         // PNG and the other outputs want colour that is not multiplied by alpha.
         let scale = match alpha {
@@ -114,7 +140,7 @@ fn to_image(canvas: &Frame, header: &ImageHeader) -> Result<Image> {
             _ => 1.0,
         };
         for (c, plane) in canvas.planes[..canvas.colours].iter().enumerate() {
-            let mut value = plane[i];
+            let mut value = rgb.map_or(plane[i], |rgb| rgb[c]);
             // Spot colours are paint over the picture, as thick as their channel says.
             for (e, extra) in header.extra.iter().enumerate() {
                 if let Some(spot) = extra.spot.filter(|_| canvas.colours == 3) {
@@ -129,7 +155,9 @@ fn to_image(canvas: &Frame, header: &ImageHeader) -> Result<Image> {
         }
     }
     let mut image = Image::new(header.width as u32, header.height as u32, kind, depth, data)?;
-    image.meta.icc.clone_from(&header.icc);
+    if black.is_none() {
+        image.meta.icc.clone_from(&header.icc);
+    }
     if let Some(cicp) = header.cicp {
         image.meta.png_color.push((*b"cICP", cicp.to_vec()));
     }

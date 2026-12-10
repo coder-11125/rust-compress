@@ -76,23 +76,30 @@ pub fn mirror(mut i: isize, n: usize) -> usize {
     }
 }
 
+/// Gaborish: each sample becomes a weighted mean of itself and its eight neighbours, `side` for the four beside it and
+/// `corner` for the four diagonal.
+pub fn blur(plane: &[f32], width: usize, height: usize, side: f32, corner: f32) -> Vec<f32> {
+    let norm = 1.0 / (1.0 + 4.0 * (side + corner));
+    let mut out = vec![0.0; plane.len()];
+    out.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+        let line = |dy: isize| &plane[mirror(y as isize + dy, height) * width..][..width];
+        let (up, here, down) = (line(-1), line(0), line(1));
+        for (x, out) in row.iter_mut().enumerate() {
+            let (l, r) = (mirror(x as isize - 1, width), mirror(x as isize + 1, width));
+            let sides = here[l] + here[r] + up[x] + down[x];
+            let corners = up[l] + up[r] + down[l] + down[r];
+            *out = (here[x] + sides * side + corners * corner) * norm;
+        }
+    });
+    out
+}
+
 impl LoopFilter {
     /// Filter the three planes. `sigma` holds one value per 8x8 block, `blocks_across` apart.
     pub fn apply(&self, planes: &mut [Vec<f32>], width: usize, height: usize, sigma: &[f32], blocks_across: usize) {
         if let Some(weights) = self.gaborish {
             for (plane, (side, corner)) in planes.iter_mut().take(3).zip(weights) {
-                let source = plane.clone();
-                let norm = 1.0 / (1.0 + 4.0 * (side + corner));
-                plane.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
-                    let line = |dy: isize| &source[mirror(y as isize + dy, height) * width..][..width];
-                    let (up, here, down) = (line(-1), line(0), line(1));
-                    for (x, out) in row.iter_mut().enumerate() {
-                        let (l, r) = (mirror(x as isize - 1, width), mirror(x as isize + 1, width));
-                        let sides = here[l] + here[r] + up[x] + down[x];
-                        let corners = up[l] + up[r] + down[l] + down[r];
-                        *out = (here[x] + sides * side + corners * corner) * norm;
-                    }
-                });
+                *plane = blur(plane, width, height, side, corner);
             }
         }
         const NEAR: [(isize, isize); 4] = [(0, -1), (-1, 0), (1, 0), (0, 1)];

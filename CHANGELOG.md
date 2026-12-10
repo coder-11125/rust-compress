@@ -12,7 +12,11 @@
   default effort. `.jxl` files can be
   read, lossless and lossy (including repacked JPEGs), and with the format's frame features
   (progressive passes, patches, splines, noise, upsampling, layers, squeeze); on files written by libjxl the decoded
-  samples differ from libjxl's by at most one level in the cases tested. CMYK files cannot be read.
+  samples differ from libjxl's by at most one level in the cases tested.
+- JPEG XL reading: CMYK files are converted to sRGB through the embedded profile's lookup table (within 5 levels of
+  lcms2 on the official conformance file), and Brotli-compressed EXIF and XMP (`brob` boxes) are read, with a Brotli
+  decoder written from scratch and checked against libbrotli on random and damaged streams. The lossy encoder uses one
+  round of the edge-preserving filter, 0.6% smaller at equal SSIMULACRA 2 on eight photographs.
 - Animations converted to AVIF no longer keep EXIF and XMP unless `--keep-metadata` is given, and `--strip-icc` now
   applies to animations.
 - AVIF files are about 6% smaller at equal SSIMULACRA 2 on photographs (quantization matrices, finer DC and chroma).

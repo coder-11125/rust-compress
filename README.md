@@ -284,16 +284,18 @@ Each codec is its own crate (`rc-png`, `rc-jpeg`, `rc-webp`, `rc-gif`, `rc-avif`
   profiles are refused). Quality targets work on stills. On eight 640-pixel photographs it was 37% smaller than JPEG from
   Pillow at equal SSIMULACRA 2 scores from 50 to 75; against libjxl's default effort it was 10% smaller at score 50 and
   1% smaller at 65 and 75. That is one metric on a small set, and the encoder's constants were tuned on half of it; it
-  has no loop filters, and libjxl may well look better to the eye. **Reading** covers lossless and lossy `.jxl` files, including repacked
+  uses one round of the edge-preserving filter (0.6% smaller than none; Gaborish made files larger), and libjxl may well look better to the eye. **Reading** covers lossless and lossy `.jxl` files, including repacked
   JPEGs, with all the frame features: progressive passes, patches, splines, noise, upsampling, layers and blending,
   squeeze and animation. Colour is grey or RGB with alpha: ICC profiles, wide-gamut and HDR
   descriptions (written out as a generated ICC profile, and `cICP` in PNG for PQ and HLG), and integer or
-  floating-point samples. Output is 8 or 16 bits, so deeper and floating-point samples are rounded and clipped to 16.
+  floating-point samples. Output is 8 or 16 bits, so deeper and floating-point samples are rounded and clipped to 16, which is as much as any output format here can hold.
   On files written by libjxl the samples differed from libjxl's decode by at most one 8-bit level in the cases tested.
-  Of the official conformance files all decode within tolerance except the CMYK one, which is reported as unsupported
-  (it needs a colour management system), and premultiplied alpha, which is converted to straight alpha. A lossy file
-  whose ICC profile is built from lookup tables is decoded to sRGB. Brotli-compressed EXIF and XMP boxes are not read,
-  and a layer more than four times the picture's area (and over 4 MP) is refused.
+  All the official conformance files decode within tolerance. CMYK files (a black channel and an embedded profile) are
+  converted to sRGB through the profile's lookup table, within 5 levels of lcms2 on the conformance file; premultiplied
+  alpha is converted to straight alpha, and a lossy file whose ICC profile is built from lookup tables is decoded to
+  sRGB. Brotli-compressed EXIF and XMP boxes are read (the Brotli decoder is written from scratch, with its dictionary
+  data taken from the brotli library; see `THIRD_PARTY_NOTICES.md`). A layer more than four times the picture's area
+  (and over 4 MP) is refused.
 - Formats: PNG, JPEG, WebP (lossless and lossy), AVIF and GIF in and out, and JPEG XL as above. Animations are written as PNG/APNG, AVIF, WebP or GIF (APNG frames are complete canvases, not dirty rectangles). JPEG: 1, 3 or 4 components, Huffman or arithmetic coding, 8 or 12 bits, plus lossless (SOF3 and SOF11, 2-16 bits) and hierarchical; 12-bit input is written back at 8 bits, hierarchical input is only read, and JPEG 2000 and JPEG-LS (different standards) are not supported.
 - WebP output is always 8-bit: the WebP format has no higher bit depth. AVIF output is 8-bit unless the source is 16-bit or `--bit-depth 10` is given.
 - GIF output is at most 256 colors and its transparency is on/off, both limits of the GIF format; animated GIFs share one palette and are not dithered. A GIF that needs a separate palette per frame is not re-coded losslessly (it is left unchanged, or re-quantized with `--lossy`).
