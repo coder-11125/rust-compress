@@ -27,7 +27,7 @@ A fast command-line image compressor for **PNG**, **JPEG**, **WebP**, **AVIF** a
 | Lossless JPEG | mozjpeg `jpegtran` | +0.4% (beats libjpeg-turbo's `jpegtran` and jpegoptim) |
 | WebP lossless | `cwebp -lossless` | +2% at ~10× the CPU (default effort is now 5: same size as 7 at about half the time, see the WebP note) |
 | WebP lossy | `cwebp -m 6` | +6-12% at ~3× the CPU (since tuned: about 1% smaller on smooth wallpapers, unproven on photographs, see the WebP note) |
-| AVIF | libaom speed 6 / speed 4 | +3-4% / +9-12%, ~30× slower than speed 6 (since sped up about 1.65x in elapsed time, 41% fewer instructions, at identical output; still far from libaom's fast presets, see the AVIF note) |
+| AVIF | libaom speed 6 / speed 4 | Default effort: −6% (512 px) and −1% (1024 px) on average over 24 images vs speed 6 at equal SSIMULACRA 2 (single pictures up to +7%), about 1.7× slower (haswell build; about 2× for the base build); `-l 8`: −2% to +0.3% but about 45× slower (see the AVIF note) |
 | GIF kept as GIF | gifsicle | −0.9% vs −4.5%; `--lossy` −5% vs `--lossy=80` −32% |
 | GIF → WebP | gif2webp | Lossless −23% vs +10% (better); lossy ~4% larger |
 
@@ -39,7 +39,9 @@ A fast command-line image compressor for **PNG**, **JPEG**, **WebP**, **AVIF** a
 curl -fsSL https://raw.githubusercontent.com/coder-11125/rust-compress/main/install.sh | sh
 ```
 
-Installs the `rc` binary for Linux or macOS (x86_64 or arm64) from the latest GitHub release. It goes to `/usr/local/bin` when that directory is writable, otherwise to `~/.local/bin`. To pin a release or choose a directory:
+Installs the `rc` binary for Linux or macOS (x86_64 or arm64) from the latest GitHub release. It goes to `/usr/local/bin` when that directory is writable, otherwise to `~/.local/bin`.
+
+On x86_64 there are two builds of the same program. The **base** build runs on any x86_64 processor. The **haswell** build is compiled for AVX2, FMA and BMI2 (Intel Haswell or AMD Excavator, from 2013 on) and uses about 18% less CPU time for byte-identical output; on a processor without those features it exits with a message instead of crashing. The installer reads the processor's features: if only the base build can run, it installs that; if both can, it shows an arrow-key menu (Up/Down, Enter; `j`/`k` and `1`/`2` also work) to choose. Without a terminal to ask on it installs the haswell build. `RC_VARIANT=base` or `RC_VARIANT=haswell` skips the question. To pin a release or choose a directory:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/coder-11125/rust-compress/main/install.sh | RC_VERSION=v0.1.0 RC_INSTALL_DIR="$HOME/bin" sh
@@ -55,7 +57,7 @@ rc update --check    # only report whether a newer release exists
 rc update --to v0.1.0   # install a specific tag (older ones too); --force reinstalls the current one
 ```
 
-The newest release is looked up on GitHub, the archive's SHA-256 is checked against the published `.sha256` file, and the new binary must run (`--version`) before it replaces the old one, which is swapped atomically. It needs `curl` and `tar` on `PATH` (both ship with macOS, Linux and Windows 10+). If the binary lives somewhere you cannot write (such as `/usr/local/bin`), re-run with `sudo`. A file literally named `update` has to be passed as `./update`.
+`rc update` keeps to the build you have (the haswell build fetches the `-haswell` asset). The newest release is looked up on GitHub, the archive's SHA-256 is checked against the published `.sha256` file, and the new binary must run (`--version`) before it replaces the old one, which is swapped atomically. It needs `curl` and `tar` on `PATH` (both ship with macOS, Linux and Windows 10+). If the binary lives somewhere you cannot write (such as `/usr/local/bin`), re-run with `sudo`. A file literally named `update` has to be passed as `./update`.
 
 ## Quick start
 
@@ -103,7 +105,7 @@ cat in.png | rc - > out.png  # stdin to stdout
 - The decoder implements the AV1 intra-frame toolset: all partition types, intra modes (directional with edge filtering and upsampling, smooth, Paeth, filter-intra, chroma-from-luma, palette), every transform size and type, segmentation, delta-q/lf, quantizer matrices, the deblocking filter, CDEF, loop restoration (Wiener and self-guided), super-resolution and film grain, in 8/10/12 bits and 4:0:0/4:2:0/4:2:2/4:4:4. Output matches dav1d bit for bit on streams from libaom, SVT-AV1, rav1e and ffmpeg, and libavif/Pillow pixel for pixel (±1 from chroma upsampling). Containers: single images, grids, alpha auxiliary images (also premultiplied), `clap`/`irot`/`imir`, `colr` nclx and ICC, EXIF and XMP. **Inter prediction** — reference slots with CDF and segmentation-map carry-over, single and compound references (average, distance, wedge, difference-weighted), inter-intra, OBMC, local and global warped motion, temporal motion vectors, scaled references and `show_existing_frame` — decodes libaom streams (all tools on, 8/10-bit, 4:0:0/4:2:0/4:4:4, tiles, odd sizes) bit for bit like dav1d; scaled references, 4:2:2 and film grain on inter frames are implemented but not cross-checked; animated AVIFs with inter frames (libavif, ffmpeg) decode too. **Intra block copy** (`allow_intrabc`, with its displacement vector prediction, variable transform trees and inter transform sets) is decoded bit for bit like dav1d. Bit depths above 8 and 4:2:2 are implemented but have had less cross-checking than 8-bit 4:2:0 / 4:4:4.
 - The encoder is lossy only. It searches partitions, intra modes with angle deltas, chroma-from-luma and transform sizes per superblock by rate-distortion cost using the real adaptive entropy-coder state, then picks the deblocking level and CDEF strengths by measured error, tries **intra block copy** for pictures with repeated content (screenshots, text, UI: a hash of every 8x8 window finds exact duplicates, and the copy variant is kept only if it wins in rate-distortion terms, since block copy frames cannot use the loop filters), tries **palette mode** (exact or clustered per-block colour lists with a colour index map) for pictures with many flat few-colour blocks, keeping it only when it wins in rate-distortion terms, and chooses a loop-restoration filter (Wiener or self-guided) per unit. Restoration parameters live inside the tile data, so the tiles are written a second time from the decisions already made. Output is 8-bit or 10-bit (`--bit-depth auto|8|10`; auto keeps 16-bit sources at 10 bits) 4:2:0 (4:4:4 at `-q 90` and up, or `--subsampling 444`) or monochrome for gray images; transparency is a monochrome auxiliary image. ICC, EXIF (with `--keep-metadata`) and XMP are stored. Streams decode identically in dav1d, libaom and Pillow.
 - AVIF inputs are left untouched unless `--lossy` is given, since re-encoding only adds generation loss.
-- The encoder is considerably slower than the JPEG/WebP ones. An earlier PSNR-only comparison against libaom (`cpu-used 4`) on eight photos and screenshots found it −6.5% smaller on average (from −26% to +4.3% per image, both decoded through the same dav1d/ffmpeg path), but the current head-to-head benchmark (see below) puts it 3-4% larger than libaom speed 6 and 9-12% larger than speed 4, and about 30x slower than speed 6; treat that table as the current figure (it predates the speed-ups described under *Head-to-head*, which cut the encoder's instructions by about 41% without changing its output). Palette, filter-intra and compound/OBMC/warp tools are not implemented in the encoder. Inter frames (one reference, block matching with quarter-sample vectors) are used for animations.
+- The encoder is considerably slower than the JPEG/WebP ones. An earlier PSNR-only comparison against libaom (`cpu-used 4`) on eight photos and screenshots found it −6.5% smaller on average (from −26% to +4.3% per image, both decoded through the same dav1d/ffmpeg path), but the current head-to-head benchmark (desktop pictures, size at equal SSIMULACRA 2 against libavif speed 6) is the one to trust: efforts up to 7 (the default) choose the partition with a cheap evaluation first and are about 1.7x slower than speed 6 on two cores with the haswell build, about 2x with the base build (24 desktop pictures: at 512 px -6.4%, -7.9% and -4.5% at SSIMULACRA 2 scores 55, 65 and 75; at 1024 px -0.3%, -2.0% and -0.2%; single pictures are up to 7% larger); efforts 8 and 9 evaluate every candidate in full, which is about equal in size to speed 6 and about 45x slower. Palette, filter-intra and compound/OBMC/warp tools are not implemented in the encoder. Inter frames (one reference, block matching with quarter-sample vectors) are used for animations.
 
 **WebP (lossless)** — full VP8L encoder and decoder:
 - Encoder tries a palette transform (bundling up to 8 pixels per symbol) or subtract-green + per-tile predictor + cross-color decorrelation, ranks the pipelines with a cheap estimate and fully encodes the best ones.
@@ -190,7 +192,7 @@ Results of the project's current benchmark against the established tools; **PNG,
 | Lossless JPEG (`-q 100`) | +0.4% vs mozjpeg's jpegtran (up to +3.5% on one file); beats libjpeg-turbo jpegtran and jpegoptim | Good |
 | WebP lossless | +2% vs `cwebp -lossless` at about 10× the CPU | Behind |
 | WebP lossy | +6-12% vs `cwebp -m 6`, about 3× the CPU | Behind |
-| AVIF | +3-4% vs libaom speed 6 (+9-12% vs speed 4), about 30× slower than speed 6 (before the speed-up noted below) | Behind, slow |
+| AVIF | Default effort: −6% (512 px) and −1% (1024 px) on average vs libaom speed 6 (single pictures up to +7%), about 1.7× slower (haswell build; about 2× for the base build); `-l 8`: about equal size, ~45× slower | Behind, slow |
 | GIF (kept as GIF) | −0.9% vs gifsicle −4.5%; `--lossy` gives −5% vs `gifsicle --lossy=80` −32% | Behind |
 | GIF → WebP | Lossless: −23% vs gif2webp +10% (better). Lossy: about 4% larger | Mixed |
 
@@ -249,6 +251,8 @@ cargo test --workspace        # unit + integration tests (cross-checked against 
 cargo clippy --workspace --all-targets -- -D warnings
 tools/check.sh                # the CI checks in order, one at a time (--quick: fmt and clippy only)
 ```
+
+The default build targets any x86_64 processor. The haswell build that releases ship next to it (AVX2, FMA and BMI2, about 18% less CPU time for the AVIF encoder, same output) is built with `cargo build --release --config .cargo/haswell.toml --target-dir target/haswell`.
 
 Requires a stable Rust toolchain (edition 2024); `rust-toolchain.toml` pins `stable` with clippy/rustfmt. No C compiler or system libraries are needed.
 

@@ -1,7 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 12-12-2026
 
+- x86_64 releases ship two builds: the base one for any processor and a `-haswell` one compiled for AVX2, FMA and BMI2
+  (`.cargo/haswell.toml`; about 18% less CPU time, byte-identical output) that exits with a message on a processor
+  without them. `install.sh` reads the processor's features and installs the base build when it is the only one that
+  can run, or asks with an arrow-key menu when both can (`RC_VARIANT=base|haswell` skips the question), and `rc update`
+  keeps to the build it is running.
+- AVIF encoding at efforts 0-7 (the default) is about 8x faster in wall time (84 G instead of 216 G instructions on the
+  benchmark photos): the partition is chosen with a cheap evaluation of each candidate block (best-predicting mode and
+  angle, luma, DCT only, a fitted rate model), and only the blocks it keeps are evaluated in full; CDEF strengths are
+  compared on a sixteenth of the blocks of large pictures over six primary strengths, the self-guided restoration search
+  tries one parameter set, the deblocking search starts at a coarser step, and a still picture's reconstruction is no
+  longer built (nothing reads it) unless a palette or block-copy trial needs it. Efforts 8 and 9 keep the exhaustive search (their files are 2-4% smaller from the flatter quantization matrices below). Against libavif speed 6 at equal SSIMULACRA 2 the files are
+  over 24 pictures 6.4%, 7.9% and 4.5% smaller at 512 px and 0.3%, 2.0% and 0.2% smaller at 1024 px at SSIMULACRA 2 scores 55, 65 and 75 (the worst single pictures are up to 7% larger), and encoding takes about 1.7x as long on two cores with the haswell build and about 2x with the base build (it was about 16x); pictures of 140k pixels or more are coded as at least two tiles at these efforts, which is what lets them use a second core (1.5x faster, 0.8% larger at 512x288). Efforts 8
+  and 9 keep the exhaustive search (about equal in size to libavif speed 6 or a little smaller, about 45x slower).
+  The 2x-speed goal is met with the haswell build and borderline with the base build (1.7x and 1.8-2.1x measured, on a loaded machine); the 1%-size goal is met on average at 512 and 1024 px, not for every picture. The deblocking level and the CDEF strengths are chosen by local structural similarity (SSIM over 8x8 windows) instead of squared error, which blurred detail away and cost SSIMULACRA 2 (up to 4 points on smooth pictures); it costs about 1% more encoding time. Quantization matrices are one level flatter than before. Photographs no longer pay for a palette or block-copy trial encode (they are gated on the picture having palette-like blocks or many exact repeats).
 - Experimental JPEG XL (`-f jxl`, new `rc-jxl` crate), checked against libjxl. Lossless stills and
   animations (8 and 16 bit, grey or RGB, with or without alpha, ICC profiles; EXIF and XMP with `--keep-metadata`): on
   eight photographs 23% smaller than optimized PNG from Pillow and 5% larger than libjxl's lossless default. JPEGs are
