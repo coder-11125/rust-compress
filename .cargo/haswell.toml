@@ -1,0 +1,9 @@
+# The "haswell" build: x86-64-v3 (AVX2, FMA, BMI2; Intel Haswell and AMD Excavator, or newer). The encoder's inner loops
+# vectorize better with it, about 15% less CPU time for the same output. A normal build targets any x86_64 processor.
+#
+#   cargo build --release --config .cargo/haswell.toml --target-dir target/haswell
+#
+# The result refuses to start on a processor that lacks those features (see `check_cpu` in `cli/src/main.rs`), and
+# `rc update` fetches the matching `-haswell` release asset.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

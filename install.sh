@@ -5,6 +5,10 @@
 #
 # Environment variables:
 #   RC_VERSION      Release tag to install, e.g. v0.1.0 (default: latest)
+#   RC_VARIANT      x86_64 only: `base` (runs on any x86_64 processor) or `haswell` (needs AVX2, FMA and BMI2, i.e.
+#                   Intel Haswell / AMD Excavator from 2013 on, and uses about 18% less CPU time). By default the
+#                   base build is installed on a processor that cannot run the haswell one, and you are asked on a
+#                   processor that can (the haswell one is chosen when there is no terminal to ask on).
 #   RC_INSTALL_DIR  Directory to install the binary into
 #                   (default: /usr/local/bin when writable, otherwise ~/.local/bin)
 set -eu
@@ -37,6 +41,94 @@ esac
 target="${arch}-${os}"
 version=${RC_VERSION:-latest}
 
+# Whether the processor has AVX2, FMA and BMI2, which the haswell build is compiled for. Unknown counts as no.
+cpu_is_haswell() {
+    flags=
+    case $os in
+        unknown-linux-gnu)
+            flags=$(grep -m 1 -i '^flags' /proc/cpuinfo 2>/dev/null | cut -d : -f 2 | tr 'A-Z' 'a-z') || flags=
+            ;;
+        apple-darwin)
+            flags=$(printf '%s %s' "$(sysctl -n machdep.cpu.features 2>/dev/null || true)" \
+                "$(sysctl -n machdep.cpu.leaf7_features 2>/dev/null || true)" | tr 'A-Z' 'a-z') || flags=
+            ;;
+    esac
+    for want in avx2 fma bmi2; do
+        case " $flags " in
+            *" $want "*) ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
+# Ask which build to install with an arrow-key menu on the terminal; the answer is left in $variant.
+choose_variant() {
+    tty=/dev/tty
+    saved=$(stty -g <"$tty")
+    # Put the terminal back however we leave.
+    trap 'stty "$saved" <"$tty" 2>/dev/null; printf "\033[?25h" >"$tty"' EXIT
+    trap 'exit 130' INT TERM HUP
+    stty -icanon -echo min 1 time 0 <"$tty"
+    printf '\033[?25l' >"$tty"
+    sel=0
+    first=1
+    while :; do
+        if [ "$first" = 1 ]; then first=0; else printf '\033[3A' >"$tty"; fi
+        printf '\033[2K\rChoose the build of rc to install (Up/Down to move, Enter to select):\n' >"$tty"
+        if [ "$sel" = 0 ]; then mark='>'; else mark=' '; fi
+        printf '\033[2K\r %s haswell  about 18%% less CPU time; needs AVX2, FMA and BMI2 (your processor has them)\n' "$mark" >"$tty"
+        if [ "$sel" = 1 ]; then mark='>'; else mark=' '; fi
+        printf '\033[2K\r %s base     runs on any x86_64 processor\n' "$mark" >"$tty"
+        key=$(dd bs=1 count=1 <"$tty" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+        case $key in
+            1b)
+                # An arrow key is ESC [ A (up) or ESC [ B (down); some terminals send ESC O A / ESC O B.
+                rest=$(dd bs=1 count=2 <"$tty" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+                case $rest in
+                    5b41 | 4f41) sel=0 ;;
+                    5b42 | 4f42) sel=1 ;;
+                esac
+                ;;
+            6b | 77) sel=0 ;; # k, w
+            6a | 73) sel=1 ;; # j, s
+            31) sel=0; break ;;
+            32) sel=1; break ;;
+            0a | 0d) break ;;
+            71 | 03) exit 130 ;; # q, Ctrl-C
+            "") err "no answer from the terminal; set RC_VARIANT=base or RC_VARIANT=haswell" ;;
+        esac
+    done
+    if [ "$sel" = 0 ]; then variant=haswell; else variant=base; fi
+    stty "$saved" <"$tty" 2>/dev/null
+    printf '\033[?25h' >"$tty"
+    trap - EXIT INT TERM HUP
+}
+
+# The two x86_64 builds; every other platform has one.
+variant=base
+if [ "$arch" = x86_64 ]; then
+    case ${RC_VARIANT:-} in
+        "" | base | haswell) ;;
+        *) err "RC_VARIANT must be base or haswell, not ${RC_VARIANT}" ;;
+    esac
+    if cpu_is_haswell; then
+        if [ -n "${RC_VARIANT:-}" ]; then
+            variant=$RC_VARIANT
+        elif (: <>/dev/tty) 2>/dev/null; then
+            choose_variant
+        else
+            info "No terminal to ask on; installing the haswell build (RC_VARIANT=base for the base one)."
+            variant=haswell
+        fi
+    else
+        [ "${RC_VARIANT:-}" != haswell ] ||
+            err "RC_VARIANT=haswell needs a processor with AVX2, FMA and BMI2, and this one does not report them"
+        info "This processor does not report AVX2, FMA and BMI2; installing the base build."
+    fi
+fi
+suffix=
+[ "$variant" = haswell ] && suffix=-haswell
+
 if [ "$version" = latest ]; then
     # The "latest" URL redirects to /releases/tag/<tag>; take the last path component.
     url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest") ||
@@ -46,7 +138,7 @@ if [ "$version" = latest ]; then
         err "could not determine the latest release tag"
 fi
 
-asset="rust-compress-${version}-${target}.tar.gz"
+asset="rust-compress-${version}-${target}${suffix}.tar.gz"
 download="https://github.com/$REPO/releases/download/$version/$asset"
 
 if [ -n "${RC_INSTALL_DIR:-}" ]; then
@@ -93,7 +185,7 @@ if ! cp "$src" "$dir/$BIN" 2>/dev/null; then
 fi
 chmod 755 "$dir/$BIN"
 
-info "Installed $BIN $version to $dir/$BIN"
+info "Installed $BIN $version ($variant build) to $dir/$BIN"
 case ":${PATH:-}:" in
     *":$dir:"*) ;;
     *) info "note: $dir is not on your PATH" ;;

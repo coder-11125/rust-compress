@@ -62,6 +62,8 @@ pub enum Command {
     about,
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true,
+    // Typing just `rc` shows the whole help (options and the `update` subcommand), not a one-line complaint.
+    arg_required_else_help = true,
     // Stated outright: clap's error messages otherwise list only the required arguments, which hides the options and
     // the `update` subcommand from anyone who just typed `rc`.
     override_usage = "rc [OPTIONS] <INPUT>...\n       rc update [OPTIONS]"

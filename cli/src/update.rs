@@ -103,7 +103,7 @@ fn update(args: &UpdateArgs) -> Result<(), String> {
         .and_then(fs::canonicalize)
         .map_err(|e| format!("could not locate the running executable: {e}"))?;
     let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
-    let stem = format!("rust-compress-{tag}-{target}");
+    let stem = format!("rust-compress-{tag}-{target}{}", build_variant());
     let asset = format!("{stem}.{ext}");
     let url = format!("{base}/releases/download/{tag}/{asset}");
 
@@ -203,6 +203,11 @@ fn swap_in(staged: &Path, exe: &Path) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// The build running now is the haswell one (`.cargo/haswell.toml`) or the base one; an update keeps to the same kind.
+fn build_variant() -> &'static str {
+    if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) { "-haswell" } else { "" }
 }
 
 /// The release asset suffix for this machine, matching `.github/workflows/release.yml`.

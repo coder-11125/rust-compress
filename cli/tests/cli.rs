@@ -411,13 +411,14 @@ fn jpeg_rejects_non_ssim_quality_targets() {
 }
 
 #[test]
-fn running_without_arguments_shows_the_full_usage_including_update() {
+fn running_without_arguments_shows_the_full_help_including_update() {
+    // Typing just `rc` lists the commands and the options, not a one-line complaint (it still exits non-zero).
     let out = cmd().assert().failure().code(2).get_output().clone();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("required arguments were not provided"), "{err}");
-    assert!(err.contains("rc [OPTIONS] <INPUT>..."), "{err}");
-    assert!(err.contains("rc update [OPTIONS]"), "{err}");
-    // --help and the error agree about how the tool is used.
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("rc [OPTIONS] <INPUT>...") && text.contains("rc update [OPTIONS]"), "{text}");
+    assert!(text.contains("Commands:") && text.contains("update"), "{text}");
+    assert!(text.contains("Options:") && text.contains("--recursive"), "{text}");
+    // --help and the bare command agree about how the tool is used.
     let help = cmd().arg("--help").assert().success().get_output().clone();
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("rc [OPTIONS] <INPUT>...") && help.contains("rc update [OPTIONS]"), "{help}");

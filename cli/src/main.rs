@@ -15,7 +15,28 @@ use crate::report::{Status, Summary};
 use std::process::ExitCode;
 use std::time::Instant;
 
+/// The haswell build (`.cargo/haswell.toml`) is compiled for AVX2, FMA and BMI2; on a processor without them it would
+/// die with an illegal instruction, so check first and say so plainly.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn check_cpu() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("bmi2")
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+fn check_cpu() -> bool {
+    true
+}
+
 fn main() -> ExitCode {
+    if !check_cpu() {
+        eprintln!(
+            "error: this is the haswell build of rc, which needs a processor with AVX2, FMA and BMI2 (Intel Haswell or \
+             AMD Excavator, or newer); install the base build instead (see the README)"
+        );
+        return ExitCode::from(1);
+    }
     let cli = Cli::parse();
     if let Some(Command::Update(args)) = &cli.command {
         return update::run(args);
