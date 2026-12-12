@@ -17,8 +17,8 @@ const WIN: usize = 8;
 
 /// Index of the 8x8 luma windows of the source picture.
 pub struct IbcIndex {
-    /// (hash, x, y) of every non-flat window, sorted.
-    entries: Vec<(u64, u16, u16)>,
+    /// (hash, x, y, varies in one direction only) of every non-flat window, sorted.
+    entries: Vec<(u64, u16, u16, bool)>,
 }
 
 impl IbcIndex {
@@ -66,7 +66,7 @@ impl IbcIndex {
                         .wrapping_add(row_hash[(y + WIN - 1) * nx + x]);
                 }
                 if !is_flat(luma, x, y) {
-                    entries.push((hv, x as u16, y as u16));
+                    entries.push((hv, x as u16, y as u16, is_ramp(luma, x, y)));
                 }
             }
         }
@@ -98,9 +98,16 @@ impl IbcIndex {
             .iter()
             .take_while(move |e| e.0 == key)
             .take(64)
-            .map(|&(_, rx, ry)| (rx as usize, ry as usize))
+            .map(|&(_, rx, ry, _)| (rx as usize, ry as usize))
             .filter(move |&p| p != (x, y))
     }
+}
+
+/// Every row of the window equals the first, or every column does.
+fn is_ramp(luma: &Plane, x: usize, y: usize) -> bool {
+    let first = &luma.row(y)[x..x + WIN];
+    let same_rows = (1..WIN).all(|j| &luma.row(y + j)[x..x + WIN] == first);
+    same_rows || (0..WIN).all(|j| luma.row(y + j)[x..x + WIN].iter().all(|&p| p == luma.at(x, y + j)))
 }
 
 fn is_flat(luma: &Plane, x: usize, y: usize) -> bool {
@@ -115,8 +122,11 @@ pub fn looks_repetitive(index: &IbcIndex) -> bool {
     if e.len() < 64 {
         return false;
     }
-    let dup = e.windows(2).filter(|p| p[0].0 == p[1].0).count();
-    dup * 10 >= e.len()
+    // Windows that vary along one axis only (the steps of a smooth gradient) repeat all over a photograph and gain
+    // nothing from a copy that intra prediction does not already give.
+    let dup = e.windows(2).filter(|p| p[0].0 == p[1].0 && !p[0].3).count();
+    // Photographs repeat up to a tenth of their windows by chance; screen content (text, icons, tiled UI) far more.
+    dup * 4 >= e.len()
 }
 
 impl<C: Coder> TileCoder<'_, C> {

@@ -364,25 +364,30 @@ pub(crate) fn box_filter(win: &Window, bit_depth: u32, r: usize, eps: u32, w: us
 
     let mut flt = vec![0i32; w * h];
     for i in 0..h {
-        let shift = if r == 2 && i & 1 == 1 { 4 } else { 5 };
+        let odd = i & 1 == 1;
+        let shift = if r == 2 && odd { 4 } else { 5 };
+        // Rows i - 1, i and i + 1 of the A and B grids (which start one row up and one column left).
+        let (up, mid, down) = (i * aw, (i + 1) * aw, (i + 2) * aw);
         for j in 0..w {
-            let (mut a, mut b) = (0i32, 0i32);
-            for dy in -1isize..=1 {
-                for dx in -1isize..=1 {
-                    let weight = if r == 2 {
-                        if (i as isize + dy) & 1 != 0 { if dx == 0 { 6 } else { 5 } } else { 0 }
-                    } else if dx == 0 || dy == 0 {
-                        4
-                    } else {
-                        3
-                    };
-                    if weight != 0 {
-                        let g = (i as isize + dy + 1) as usize * aw + (j as isize + dx + 1) as usize;
-                        a += weight * a_grid[g];
-                        b += weight * b_grid[g];
-                    }
+            // The weighted sum over the three grid values `[row + j, row + j + 1, row + j + 2]` of a row.
+            let sums = |grid: &[i32], row: usize, middle: i32, side: i32| {
+                middle * grid[row + j + 1] + side * (grid[row + j] + grid[row + j + 2])
+            };
+            let (a, b) = if r == 2 {
+                if odd {
+                    (sums(&a_grid, mid, 6, 5), sums(&b_grid, mid, 6, 5))
+                } else {
+                    (
+                        sums(&a_grid, up, 6, 5) + sums(&a_grid, down, 6, 5),
+                        sums(&b_grid, up, 6, 5) + sums(&b_grid, down, 6, 5),
+                    )
                 }
-            }
+            } else {
+                (
+                    sums(&a_grid, up, 4, 3) + sums(&a_grid, mid, 4, 4) + sums(&a_grid, down, 4, 3),
+                    sums(&b_grid, up, 4, 3) + sums(&b_grid, mid, 4, 4) + sums(&b_grid, down, 4, 3),
+                )
+            };
             let v = a * win.at(j as isize, i as isize) as i32 + b;
             flt[i * w + j] = round2(v, SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS);
         }

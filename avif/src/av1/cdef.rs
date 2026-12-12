@@ -136,6 +136,114 @@ pub fn cdef_frame_planes(
             }
         }
     }
+    let coeff_shift = pre.bit_depth as u32 - 8;
+    each_filtered_block(
+        pre,
+        p,
+        cdef_idx,
+        cdef_stride,
+        skip,
+        mi_cols,
+        mi_rows,
+        planes,
+        dirs,
+        1,
+        &mut |plane, blk, params| {
+            filter_block(&pre.planes[plane], &mut out.planes[plane], blk, params, coeff_shift);
+        },
+    );
+}
+
+/// How much the local structural dissimilarity of `plane` against `reference` (over its first `visible` columns and
+/// rows) changes when `pre` is CDEF-filtered, without building the filtered frame: the sum over blocks of how much
+/// 1 - SSIM of a block grows. A filter that blurs detail away is charged for it, which squared error hardly does, and
+/// SSIMULACRA 2 and the eye do. Positive means worse.
+#[allow(clippy::too_many_arguments)]
+pub fn cdef_dissim_change(
+    pre: &Frame,
+    reference: &Plane,
+    visible: (usize, usize),
+    p: &CdefParams,
+    cdef_idx: &[i8],
+    cdef_stride: usize,
+    skip: &[bool],
+    mi_cols: usize,
+    mi_rows: usize,
+    plane: usize,
+    dirs: &CdefDirections,
+    sample: usize,
+) -> f64 {
+    let coeff_shift = pre.bit_depth as u32 - 8;
+    let k = f64::from(1u32 << coeff_shift);
+    let (c1, c2) = ((0.01 * 255.0 * k).powi(2), (0.03 * 255.0 * k).powi(2));
+    let mut change = 0f64;
+    each_filtered_block(
+        pre,
+        p,
+        cdef_idx,
+        cdef_stride,
+        skip,
+        mi_cols,
+        mi_rows,
+        1 << plane,
+        Some(dirs),
+        sample,
+        &mut |pl, blk, params| {
+            let (x0, y0) = ((blk.c * 4) >> blk.sx, (blk.r * 4) >> blk.sy);
+            let before = &pre.planes[pl];
+            // Sums over the visible part of the block: n, reference, filtered, unfiltered and their products.
+            let (mut n, mut sr, mut srr) = (0f64, 0f64, 0f64);
+            let (mut sn, mut snn, mut snr) = (0f64, 0f64, 0f64);
+            let (mut so, mut soo, mut sor) = (0f64, 0f64, 0f64);
+            filter_rows(before, blk, params, coeff_shift, &mut |i, row| {
+                let y = y0 + i;
+                if y >= visible.1 {
+                    return;
+                }
+                for (j, &new) in row.iter().enumerate().take(visible.0.saturating_sub(x0)) {
+                    let r = f64::from(reference.at(x0 + j, y));
+                    let (nw, od) = (f64::from(new), f64::from(before.at(x0 + j, y)));
+                    n += 1.0;
+                    sr += r;
+                    srr += r * r;
+                    sn += nw;
+                    snn += nw * nw;
+                    snr += nw * r;
+                    so += od;
+                    soo += od * od;
+                    sor += od * r;
+                }
+            });
+            if n < 4.0 {
+                return;
+            }
+            let ssim = |sx: f64, sxx: f64, sxr: f64| -> f64 {
+                let (mx, mr) = (sx / n, sr / n);
+                let (vx, vr, cv) = (sxx / n - mx * mx, srr / n - mr * mr, sxr / n - mx * mr);
+                (2.0 * mx * mr + c1) * (2.0 * cv + c2) / ((mx * mx + mr * mr + c1) * (vx + vr + c2))
+            };
+            change += n * (ssim(so, soo, sor) - ssim(sn, snn, snr));
+        },
+    );
+    change
+}
+
+/// Calls `filter(plane, block, [pri, sec, damping, dir])` for every block-plane CDEF changes, with the strengths and
+/// direction worked out as the specification says.
+#[allow(clippy::too_many_arguments)]
+fn each_filtered_block(
+    pre: &Frame,
+    p: &CdefParams,
+    cdef_idx: &[i8],
+    cdef_stride: usize,
+    skip: &[bool],
+    mi_cols: usize,
+    mi_rows: usize,
+    planes: u8,
+    dirs: Option<&CdefDirections>,
+    sample: usize,
+    filter: &mut impl FnMut(usize, &Block, [i32; 4]),
+) {
     let num_planes = pre.planes.len();
     let (sx, sy) = (pre.sub_x as usize, pre.sub_y as usize);
     let coeff_shift = pre.bit_depth as u32 - 8;
@@ -144,6 +252,10 @@ pub fn cdef_frame_planes(
     while r < mi_rows {
         let mut c = 0;
         while c < mi_cols {
+            if sample > 1 && ((r / 2) + 3 * (c / 2)) % sample != 0 {
+                c += 2;
+                continue;
+            }
             if let Some(idx) = block_is_filtered(cdef_idx, cdef_stride, skip, mi_cols, mi_rows, r, c) {
                 let any_pri = p.y_pri[idx] != 0 || (num_planes > 1 && p.uv_pri[idx] != 0);
                 let (y_dir, var) = if !any_pri {
@@ -164,13 +276,7 @@ pub fn cdef_frame_planes(
                 let damping = p.damping as i32 + coeff_shift as i32;
                 let blk = Block { c, r, sx: 0, sy: 0, mi_cols, mi_rows };
                 if planes & 1 != 0 && (pri != 0 || sec != 0) {
-                    filter_block(
-                        &pre.planes[0],
-                        &mut out.planes[0],
-                        &blk,
-                        [pri, sec, damping, dir as i32],
-                        coeff_shift,
-                    );
+                    filter(0, &blk, [pri, sec, damping, dir as i32]);
                 }
 
                 if num_planes > 1 {
@@ -186,13 +292,7 @@ pub fn cdef_frame_planes(
                     let damping = damping - 1;
                     let blk = Block { c, r, sx, sy, mi_cols, mi_rows };
                     for plane in (1..num_planes).filter(|&pl| planes >> pl & 1 != 0 && (pri != 0 || sec != 0)) {
-                        filter_block(
-                            &pre.planes[plane],
-                            &mut out.planes[plane],
-                            &blk,
-                            [pri, sec, damping, dir],
-                            coeff_shift,
-                        );
+                        filter(plane, &blk, [pri, sec, damping, dir]);
                     }
                 }
             }
@@ -310,6 +410,15 @@ fn constrain_adj(diff: i32, threshold: i32, adj: i32) -> i32 {
 
 /// The CDEF filter process (7.15.3) for the part of an 8x8 luma block lying in one plane. `[pri, sec, damping, dir]`.
 fn filter_block(src: &Plane, dst: &mut Plane, blk: &Block, params: [i32; 4], coeff_shift: u32) {
+    let (x0, y0) = ((blk.c * 4) >> blk.sx, (blk.r * 4) >> blk.sy);
+    filter_rows(src, blk, params, coeff_shift, &mut |i, row| {
+        dst.data[(y0 + i) * dst.stride + x0..][..row.len()].copy_from_slice(row);
+    });
+}
+
+/// `filter_block`, handing each filtered row (its index within the block, and its samples) to `emit` instead of
+/// storing it.
+fn filter_rows(src: &Plane, blk: &Block, params: [i32; 4], coeff_shift: u32, emit: &mut impl FnMut(usize, &[u16])) {
     let [pri, sec, damping, dir] = params;
     if pri == 0 && sec == 0 {
         return;
@@ -369,11 +478,12 @@ fn filter_block(src: &Plane, dst: &mut Plane, blk: &Block, params: [i32; 4], coe
                 }
             }
         }
-        let out = &mut dst.data[(y0 + i) * dst.stride + x0..][..w];
+        let mut out = [0u16; 8];
         for j in 0..w {
             let v = x[j] + ((8 + sum[j] - (sum[j] < 0) as i32) >> 4);
             out[j] = v.clamp(min[j] as i32, max[j]) as u16;
         }
+        emit(i, &out[..w]);
     }
 }
 

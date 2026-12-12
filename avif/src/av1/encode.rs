@@ -10,7 +10,7 @@ use super::consts::*;
 use super::entropy::Coder;
 use super::frame::Plane;
 use super::itx::{self, ADST_ADST, ADST_DCT, DCT_ADST, DCT_DCT};
-use super::tile::{Blk, CoefBlock, FrameState, StoredCoefs, TileCoder};
+use super::tile::{Blk, FrameState, StoredCoefs, TileCoder};
 
 /// Source pictures and encoder tuning, attached to a [`TileCoder`] that encodes.
 pub struct EncSrc {
@@ -22,8 +22,15 @@ pub struct EncSrc {
     pub fixed_bsize: u8,
     /// Rounding offset of the quantizer, 0..=256 (256 = round to nearest).
     pub quant_round: i64,
+    /// Rounding offset that decides between zero and one (never above `quant_round`): a one costs more bits than the
+    /// squared error it saves unless the coefficient is clearly past the half.
+    pub zero_round: i64,
     /// Search effort 0..=9: higher examines more partitions and modes.
     pub effort: u8,
+    /// Choose partitions with cheap evaluations first, then evaluate the chosen blocks in full.
+    pub fast: bool,
+    /// Edge directions of the luma source, for the cheap search.
+    pub orient: Option<std::sync::Arc<super::rdo::Orient>>,
     /// Index of the source for finding intra block copy vectors, when the frame allows them.
     pub ibc: Option<std::sync::Arc<super::ibc_search::IbcIndex>>,
 }
@@ -57,6 +64,7 @@ pub fn quantize(
     dc_q: i64,
     ac_q: i64,
     round: i64,
+    zero_round: i64,
     qm: Option<&[u8]>,
     out: &mut [i32; 1024],
 ) -> usize {
@@ -75,6 +83,18 @@ pub fn quantize(
             }
             let c = c as i64;
             let (num, den) = (((c.abs() << shift) * 256) + step * round, step * 256);
+            let num = {
+                // Zero versus one is decided with its own (smaller) rounding offset: a one is worth less than it costs.
+                let r0 = zero_round.min(round);
+                let zero_num = ((c.abs() << shift) * 256) + step * r0;
+                if zero_num < den {
+                    zero_num
+                } else if num < 2 * den {
+                    den
+                } else {
+                    num
+                }
+            };
             // Most coefficients quantize to zero: skip the division. Narrow operands use the cheaper 32-bit one.
             let mag = if (0..den).contains(&num) {
                 0
@@ -111,6 +131,46 @@ pub fn quantize(
     }
     eob
 }
+
+/// Efforts up to this one choose the partition with cheap evaluations first (see `plan_sb`); above it every
+/// candidate is evaluated in full.
+pub const FAST_SEARCH_MAX_EFFORT: u8 = 7;
+
+/// The cheap search's blocks are coded a little more coarsely: its rate estimates run low.
+const FAST_LAMBDA: f64 = 1.2;
+
+/// Rate model of the partition search: bits (1/256) = c0 + c1 * eob + c2 * nonzero + c3 * sum log2(1 + |level|),
+/// fitted per transform size to the real coefficient cost of DCT blocks.
+const FAST_RATE: [[f32; 4]; 13] = [
+    [1375.63, 229.39, -70.89, 556.68],
+    [1535.02, 112.54, 137.72, 500.35],
+    [2567.26, 58.63, 260.54, 474.84],
+    [3521.77, 28.69, 445.16, 406.11],
+    [4700.47, 37.94, 375.9, 433.1],
+    [1734.81, 156.75, 51.96, 522.9],
+    [1672.38, 144.14, 93.67, 512.29],
+    [1996.66, 83.09, 225.06, 478.71],
+    [1864.72, 87.95, 200.45, 488.34],
+    [2834.42, 41.18, 407.75, 412.79],
+    [2598.86, 38.72, 436.48, 398.51],
+    [4357.23, 28.67, 442.96, 413.76],
+    [3554.58, 39.84, 222.91, 520.61],
+];
+
+/// log2(1 + n) for small n.
+static LOG2_P1: [f32; 64] = {
+    let mut t = [0f32; 64];
+    let mut i = 0;
+    while i < 64 {
+        // 1 + log2 of the integer part, refined linearly: good enough for a rate model.
+        let n = (i + 1) as u32;
+        let fl = 31 - n.leading_zeros();
+        let frac = (n as f32) / ((1u32 << fl) as f32) - 1.0;
+        t[i] = fl as f32 + frac;
+        i += 1;
+    }
+    t
+};
 
 impl<C: Coder> TileCoder<'_, C> {
     /// Partition decision for the node at (r, c): from the superblock search, or the next logged one when replaying.
@@ -197,7 +257,8 @@ impl<C: Coder> TileCoder<'_, C> {
         let th = TX_H[tx_sz as usize] as usize;
         let bit_depth = self.f.seq.color.bit_depth;
         let (dc_q, ac_q) = self.quant_steps(b, plane);
-        let (round, lambda) = self.enc_src.as_ref().map_or((128, 0.0), |e| (e.quant_round, e.lambda));
+        let (round, lambda, zero_round) =
+            self.enc_src.as_ref().map_or((128, 0.0, 128), |e| (e.quant_round, e.lambda, e.zero_round));
         // Residual = source - prediction (the frame buffer holds the prediction).
         let [mut residual, mut coefs, mut best_quant] = std::mem::take(&mut self.an_scratch);
         residual.resize(tw * th, 0);
@@ -212,18 +273,23 @@ impl<C: Coder> TileCoder<'_, C> {
                 }
             }
         }
-        // Only compared with the hash of the same residual computed later in this run: four independent lanes.
-        let mut lanes = [0xcbf2_9ce4_8422_2325u64; 4];
-        let mut chunks = residual.chunks_exact(4);
-        for c in &mut chunks {
-            for (h, &r) in lanes.iter_mut().zip(c) {
+        // Only compared with the hash of the same residual computed later in this run: four independent lanes. (The
+        // cheap search keeps nothing to compare with.)
+        let hash = if self.proxy {
+            1
+        } else {
+            let mut lanes = [0xcbf2_9ce4_8422_2325u64; 4];
+            let mut chunks = residual.chunks_exact(4);
+            for c in &mut chunks {
+                for (h, &r) in lanes.iter_mut().zip(c) {
+                    *h = (*h ^ (r as u32 as u64)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            for (h, &r) in lanes.iter_mut().zip(chunks.remainder()) {
                 *h = (*h ^ (r as u32 as u64)).wrapping_mul(0x0100_0000_01b3);
             }
-        }
-        for (h, &r) in lanes.iter_mut().zip(chunks.remainder()) {
-            *h = (*h ^ (r as u32 as u64)).wrapping_mul(0x0100_0000_01b3);
-        }
-        let hash = lanes.iter().fold(0u64, |a, &h| (a.rotate_left(17) ^ h).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1;
+            lanes.iter().fold(0u64, |a, &h| (a.rotate_left(17) ^ h).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1
+        };
         if let Some(sc) = self.pre_coefs.pop_front()
             && sc.hash == hash
         {
@@ -257,6 +323,10 @@ impl<C: Coder> TileCoder<'_, C> {
             }
         } else if effort < 2 || !self.full_tx {
             &[DCT_DCT]
+        } else if effort >= 5 && self.enc_src.as_ref().is_some_and(|e| e.fast) {
+            // The cheap search: the identity and one-dimensional transforms rarely win on natural pictures and tend to
+            // be chosen on noise, which costs more than the extra types gain.
+            &[DCT_DCT, ADST_ADST]
         } else if effort < 5 {
             &[DCT_DCT, ADST_ADST, IDTX]
         } else if setup.tx_set == 1 {
@@ -265,7 +335,8 @@ impl<C: Coder> TileCoder<'_, C> {
             &[DCT_DCT, ADST_DCT, DCT_ADST, ADST_ADST, IDTX]
         };
         let (cw, ch) = (tw.min(32), th.min(32));
-        let mut cb = CoefBlock { eob: 0, tx_type: 0, quant: [0; 1024] };
+        // Every use writes what it reads (`quantize` fills the coded area, `code_txb` clears its level scratch).
+        let mut cb = self.an_cb.take().unwrap_or_default();
         // The forward transform overwrites every coefficient.
         coefs.resize(tw * th, 0);
         // (cost, type, eob, bits) of the best candidate so far, its quantized levels in `best_quant`. Candidates are
@@ -274,16 +345,55 @@ impl<C: Coder> TileCoder<'_, C> {
         for &tx_type in types {
             itx::forward_transform(&residual, tw, tx_sz, tx_type, b.lossless, bit_depth, &mut coefs);
             let qm = self.quant_matrix(b, plane, tx_sz, tx_type);
-            let eob = quantize(&coefs, tx_sz, tx_type, dc_q as i64, ac_q as i64, round, qm, &mut cb.quant);
+            let eob = quantize(&coefs, tx_sz, tx_type, dc_q as i64, ac_q as i64, round, zero_round, qm, &mut cb.quant);
             cb.eob = eob;
             cb.tx_type = tx_type;
-            let bits = self.txb_cost(b, plane, x, y, tx_sz, &mut cb);
-            let err: f64 = if eob > 0 && !b.lossless {
-                let (dq, _, _) = self.dequant_block(b, plane, tx_sz, tx_type, &cb.quant[..]);
-                coefs.iter().zip(&dq).map(|(&c, &d)| ((c - d) as f64).powi(2)).sum::<f64>()
+            let bits = if self.proxy && plane == 0 && eob > 0 {
+                // The partition search only needs rough rates: a linear model of the coefficient statistics.
+                let m = FAST_RATE[(tx_sz as usize).min(12)];
+                let (mut nnz, mut sl) = (0f32, 0f32);
+                for &q in &cb.quant[..cw * ch] {
+                    if q != 0 {
+                        nnz += 1.0;
+                        sl += LOG2_P1[(q.unsigned_abs() as usize).min(63)];
+                    }
+                }
+                (m[0] + m[1] * eob as f32 + m[2] * nnz + m[3] * sl).max(0.0) as u64
             } else {
-                coefs.iter().map(|&c| (c as f64).powi(2)).sum::<f64>()
+                self.txb_cost(b, plane, x, y, tx_sz, &mut cb)
             };
+            // Squared coefficient error: the energy of the coded area (the rest of the block is zero), corrected at
+            // the nonzero levels. All sums are integers far below 2^53, so they equal the floating-point sums.
+            let mut e: i64 = 0;
+            for i in 0..ch {
+                e += coefs[i * tw..i * tw + cw].iter().map(|&c| i64::from(c) * i64::from(c)).sum::<i64>();
+            }
+            if eob > 0 && !b.lossless {
+                let tx_sz_ctx = ((TX_SQR[tx_sz as usize] + TX_SQR_UP[tx_sz as usize] + 1) >> 1) as i32;
+                let dq_shift = (tx_sz_ctx - 2).max(0);
+                let limit = 1i64 << (7 + bit_depth as i32);
+                for i in 0..ch {
+                    for j in 0..cw {
+                        let pos = i * cw + j;
+                        let q = cb.quant[pos];
+                        if q == 0 {
+                            continue;
+                        }
+                        let mut step = if pos == 0 { dc_q } else { ac_q } as i64;
+                        if let Some(m) = qm {
+                            step = (step * m[pos] as i64 + 16) >> 5;
+                        }
+                        let mut d = ((q.unsigned_abs() as i64 * step) & 0xff_ffff) >> dq_shift;
+                        if q < 0 {
+                            d = -d;
+                        }
+                        let d = d.clamp(-limit, limit - 1);
+                        let c = i64::from(coefs[i * tw + j]);
+                        e += (c - d) * (c - d) - c * c;
+                    }
+                }
+            }
+            let err = e as f64;
             let sse = if b.lossless { 0.0 } else { err * itx::dist_scale(tx_sz, tx_type) };
             let j = sse + lambda * bits as f64 / 256.0;
             if best.as_ref().is_none_or(|b| j < b.0) {
@@ -304,7 +414,9 @@ impl<C: Coder> TileCoder<'_, C> {
         if eob > 0 {
             for pos in 0..cw * ch {
                 if best_quant[pos] != 0 {
-                    sc.coefs.push((pos as u16, best_quant[pos]));
+                    if self.keep_coefs {
+                        sc.coefs.push((pos as u16, best_quant[pos]));
+                    }
                     self.cb.quant[pos] = best_quant[pos];
                 }
             }
@@ -327,6 +439,7 @@ impl<C: Coder> TileCoder<'_, C> {
             self.an_dist += sse as f64;
         }
         self.an_scratch = [residual, coefs, best_quant];
+        self.an_cb = Some(cb);
         sc
     }
 }
@@ -393,10 +506,23 @@ impl Default for EncodeParams {
 pub struct Encoded {
     /// Sequence header OBU followed by the frame OBU (no temporal delimiter).
     pub data: Vec<u8>,
-    /// The picture the decoder will produce (after the loop filters).
-    pub recon: Frame,
+    /// The picture the decoder will produce (after the loop filters). Left unbuilt for a still picture, which nothing
+    /// predicts from; `recon()` builds it on demand.
+    pub recon: Option<Frame>,
+    pending: Option<Box<FrameState>>,
     pub seq: SequenceHeader,
     pub hdr: FrameHeader,
+}
+
+impl Encoded {
+    /// The reconstruction, built now if it has not been yet.
+    pub fn recon(&mut self) -> Result<&Frame> {
+        if self.recon.is_none() {
+            let fs = self.pending.take().expect("an encoded picture holds its reconstruction or the state to build it");
+            self.recon = Some(super::decoder::finish_frame(*fs)?);
+        }
+        Ok(self.recon.as_ref().expect("built above"))
+    }
 }
 
 fn level_for(width: usize, height: usize) -> u8 {
@@ -464,24 +590,26 @@ pub fn encode_picture(src: &Frame, color: &ColorConfig, p: &EncodeParams) -> Res
     }
     // Same quantizer on every side, so compare error plus lambda times bits.
     let q = ac_q_for(p.base_q_idx, color.bit_depth) / 8.0;
-    let lambda = p.lambda_scale * q * q;
-    let cost = |e: &Encoded| {
-        let sse: f64 = (0..src.planes.len()).map(|pl| plane_sse(&e.recon, src, pl)).sum();
-        sse + lambda * 8.0 * e.data.len() as f64
+    // The weight of a bit the search itself uses (see `FAST_LAMBDA`).
+    let lambda = p.lambda_scale * q * q * if p.effort <= FAST_SEARCH_MAX_EFFORT { FAST_LAMBDA } else { 1.0 };
+    let cost = |e: &mut Encoded| -> Result<f64> {
+        let len = e.data.len();
+        let recon = e.recon()?;
+        let sse: f64 = (0..src.planes.len()).map(|pl| plane_sse(recon, src, pl)).sum();
+        Ok(sse + lambda * 8.0 * len as f64)
     };
     if p.palette && std::env::var_os("AV1_NO_PALETTE").is_none() && palette_like(src) {
         match encode_frame(src, color, &EncodeParams { palette_frame: true, ..plain_params.clone() }) {
-            Ok(pal) => {
+            Ok(mut pal) => {
+                let (j_best, j_pal) = (cost(&mut best)?, cost(&mut pal)?);
                 if stats {
                     eprintln!(
-                        "palette trial: plain {} bytes (J {:.0}), palette {} bytes (J {:.0})",
+                        "palette trial: plain {} bytes (J {j_best:.0}), palette {} bytes (J {j_pal:.0})",
                         best.data.len(),
-                        cost(&best),
                         pal.data.len(),
-                        cost(&pal)
                     );
                 }
-                if cost(&pal) < cost(&best) {
+                if j_pal < j_best {
                     best = pal;
                 }
             }
@@ -508,7 +636,7 @@ pub fn encode_picture(src: &Frame, color: &ColorConfig, p: &EncodeParams) -> Res
     }
     drop(probe);
     // Block copy frames cannot use the deblocking, CDEF and restoration filters; they allow palette mode too.
-    let copy = match encode_frame(src, color, &EncodeParams { ibc_frame: true, ..plain_params.clone() }) {
+    let mut copy = match encode_frame(src, color, &EncodeParams { ibc_frame: true, ..plain_params.clone() }) {
         Ok(c) => c,
         Err(e) => {
             if stats {
@@ -517,20 +645,20 @@ pub fn encode_picture(src: &Frame, color: &ColorConfig, p: &EncodeParams) -> Res
             return Ok(best);
         }
     };
+    let (j_best, j_copy) = (cost(&mut best)?, cost(&mut copy)?);
     if stats {
         eprintln!(
-            "intra block copy trial: best so far {} bytes (J {:.0}), copy {} bytes (J {:.0})",
+            "intra block copy trial: best so far {} bytes (J {j_best:.0}), copy {} bytes (J {j_copy:.0})",
             best.data.len(),
-            cost(&best),
             copy.data.len(),
-            cost(&copy)
         );
     }
-    Ok(if cost(&copy) < cost(&best) { copy } else { best })
+    Ok(if j_copy < j_best { copy } else { best })
 }
 
 /// Does the picture have enough small flat-colour blocks (text, UI, line art) to be worth a palette trial? Counts 8x8
-/// luma blocks with two to eight distinct values.
+/// luma blocks with two to eight distinct values that are far apart: a smooth gradient also has few values per block,
+/// but they are neighbours, and trying palette mode on a photograph costs a whole second encode for nothing.
 fn palette_like(src: &Frame) -> bool {
     let pl = &src.planes[0];
     let (w, h) = (src.width, src.height);
@@ -541,10 +669,12 @@ fn palette_like(src: &Frame) -> bool {
     for by in (0..h - 7).step_by(8) {
         for bx in (0..w - 7).step_by(8) {
             let mut seen = [0u16; 9];
+            let (mut lo, mut hi) = (u16::MAX, 0u16);
             let mut n = 0;
             'blk: for y in 0..8 {
                 for x in 0..8 {
                     let v = pl.at(bx + x, by + y);
+                    (lo, hi) = (lo.min(v), hi.max(v));
                     if !seen[..n].contains(&v) {
                         if n == 9 {
                             break 'blk;
@@ -555,7 +685,7 @@ fn palette_like(src: &Frame) -> bool {
                 }
             }
             blocks += 1;
-            hits += (2..=8).contains(&n) as u32;
+            hits += ((2..=8).contains(&n) && hi - lo >= 48 << (src.bit_depth - 8)) as u32;
         }
     }
     blocks > 0 && hits * 50 >= blocks
@@ -577,7 +707,7 @@ fn encode_frame(src: &Frame, color: &ColorConfig, p: &EncodeParams) -> Result<En
         mi_rows: 2 * h.div_ceil(8),
         ..Default::default()
     };
-    let (cols_log2, rows_log2) = tile_layout(w, h);
+    let (cols_log2, rows_log2) = tile_layout(w, h, p.effort <= FAST_SEARCH_MAX_EFFORT);
     hdr.tile_info = obu_write::uniform_tile_info(&seq, hdr.mi_cols, hdr.mi_rows, cols_log2, rows_log2);
     hdr.quant.base_q_idx = p.base_q_idx;
     if p.perceptual && p.base_q_idx > 0 {
@@ -586,7 +716,7 @@ fn encode_frame(src: &Frame, color: &ColorConfig, p: &EncodeParams) -> Result<En
         hdr.quant.delta_q_y_dc = -8;
         (hdr.quant.delta_q_u_dc, hdr.quant.delta_q_u_ac) = (-8, -8);
         (hdr.quant.delta_q_v_dc, hdr.quant.delta_q_v_ac) = (-8, -8);
-        let level = (7 - (i32::from(p.base_q_idx) - 110) * 24 / 256).clamp(0, 14) as u8;
+        let level = (7 - (i32::from(p.base_q_idx) - 110) * 24 / 256 - 5).clamp(0, 14) as u8;
         hdr.quant.using_qmatrix = true;
         (hdr.quant.qm_y, hdr.quant.qm_u, hdr.quant.qm_v) = (level, level, level);
         hdr.seg_qm_level = [[level; 8]; 3];
@@ -639,6 +769,8 @@ fn encode_frame(src: &Frame, color: &ColorConfig, p: &EncodeParams) -> Result<En
     } else {
         None
     };
+    let orient = (p.effort <= FAST_SEARCH_MAX_EFFORT && p.reference.is_none() && !p.ibc_frame)
+        .then(|| std::sync::Arc::new(super::rdo::Orient::build(&planes[0])));
     let ti = hdr.tile_info.clone();
     let tiles: Vec<((usize, usize), (usize, usize))> = (0..ti.rows)
         .flat_map(|r| {
@@ -649,7 +781,8 @@ fn encode_frame(src: &Frame, color: &ColorConfig, p: &EncodeParams) -> Result<En
         })
         .collect();
     let q = ac_q_for(p.base_q_idx, color.bit_depth) / 8.0;
-    let lambda = p.lambda_scale * q * q;
+    let fast = p.effort <= FAST_SEARCH_MAX_EFFORT && p.reference.is_none() && !p.ibc_frame;
+    let lambda = p.lambda_scale * q * q * if fast { FAST_LAMBDA } else { 1.0 };
     let hdr_disable_cdf_update = hdr.disable_cdf_update;
     // Code one tile: searching and writing in one go, or (given its logs) only writing what was decided before.
     let encode_tile = |fs: &mut FrameState,
@@ -671,8 +804,11 @@ fn encode_frame(src: &Frame, color: &ColorConfig, p: &EncodeParams) -> Result<En
                 lambda,
                 fixed_bsize: p.fixed_bsize,
                 quant_round: p.quant_round,
+                zero_round: if fast { p.quant_round * 9 / 10 } else { p.quant_round },
                 effort: p.effort,
                 ibc: ibc.clone(),
+                fast,
+                orient: orient.clone(),
             });
         }
         tc.decode_tile()?;
@@ -711,7 +847,7 @@ fn encode_frame(src: &Frame, color: &ColorConfig, p: &EncodeParams) -> Result<En
         Ok((data, all_logs))
     };
     let (mut tile_data, tile_logs) = run_tiles(&mut fs, None)?;
-    let filtered = if p.ibc_frame { None } else { choose_filters(&mut fs, src, p.base_q_idx) };
+    let filtered = if p.ibc_frame { None } else { choose_filters(&mut fs, src, p.base_q_idx, p.effort) };
     let mut hdr = fs.hdr.clone();
 
     // Loop restoration needs the final pictures, but its parameters are coded inside the tile data: choose them,
@@ -763,8 +899,11 @@ fn encode_frame(src: &Frame, color: &ColorConfig, p: &EncodeParams) -> Result<En
     }
     let mut data = obu_write::write_obu(obu::OBU_SEQUENCE_HEADER, &obu_write::sequence_header_payload(&seq));
     data.extend(obu_write::write_obu(obu::OBU_FRAME, &payload));
-    let recon = super::decoder::finish_frame(fs)?;
-    Ok(Encoded { data, recon, seq, hdr })
+    if p.still {
+        return Ok(Encoded { data, recon: None, pending: Some(Box::new(fs)), seq, hdr });
+    }
+    let recon = Some(super::decoder::finish_frame(fs)?);
+    Ok(Encoded { data, recon, pending: None, seq, hdr })
 }
 
 type TileOut = (Vec<u8>, TileLogs);
@@ -821,11 +960,61 @@ fn plane_sse(a: &Frame, b: &Frame, plane: usize) -> f64 {
     sse
 }
 
+/// Local structural dissimilarity of one plane against the source: the sum over 8x8 windows (every 4 samples) of
+/// 1 - SSIM, in units of windows. Unlike squared error it charges for detail a filter blurs away.
+fn plane_dissim(a: &Frame, b: &Frame, plane: usize) -> f64 {
+    let (pa, pb) = (&a.planes[plane], &b.planes[plane]);
+    let (sx, sy) = if plane == 0 { (0, 0) } else { (a.sub_x as usize, a.sub_y as usize) };
+    let (w, h) = ((b.width + sx) >> sx, (b.height + sy) >> sy);
+    let k = f64::from(1u32 << (a.bit_depth - 8));
+    let (c1, c2) = ((0.01 * 255.0 * k).powi(2), (0.03 * 255.0 * k).powi(2));
+    let (cw, ch) = (w / 4, h / 4);
+    if cw < 2 || ch < 2 {
+        return plane_sse(a, b, plane);
+    }
+    // Sums of x, y, x^2, y^2, xy over each 4x4 cell.
+    let mut cells = vec![[0f64; 5]; cw * ch];
+    for cy in 0..ch {
+        for i in 0..4 {
+            let (ra, rb) = (pa.row(cy * 4 + i), pb.row(cy * 4 + i));
+            for cx in 0..cw {
+                let c = &mut cells[cy * cw + cx];
+                for j in 0..4 {
+                    let (x, y) = (f64::from(ra[cx * 4 + j]), f64::from(rb[cx * 4 + j]));
+                    c[0] += x;
+                    c[1] += y;
+                    c[2] += x * x;
+                    c[3] += y * y;
+                    c[4] += x * y;
+                }
+            }
+        }
+    }
+    let mut total = 0f64;
+    for cy in 0..ch - 1 {
+        for cx in 0..cw - 1 {
+            let mut t = [0f64; 5];
+            for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let c = &cells[(cy + dy) * cw + cx + dx];
+                for (ti, ci) in t.iter_mut().zip(c) {
+                    *ti += ci;
+                }
+            }
+            let n = 64.0;
+            let (mx, my) = (t[0] / n, t[1] / n);
+            let (vx, vy, cv) = (t[2] / n - mx * mx, t[3] / n - my * my, t[4] / n - mx * my);
+            let ssim = (2.0 * mx * my + c1) * (2.0 * cv + c2) / ((mx * mx + my * my + c1) * (vx + vy + c2));
+            total += 1.0 - ssim;
+        }
+    }
+    total
+}
+
 /// Pick the deblocking levels and the CDEF strengths that minimise the error against the source, and store them
 /// in the frame header. The entropy-coded data does not depend on them.
-fn choose_filters(fs: &mut FrameState, src: &Frame, base_q_idx: u8) -> Option<(Frame, Frame)> {
-    use super::cdef::{CdefParams, cdef_directions, cdef_frame, cdef_frame_planes};
-    use super::deblock::deblock_frame;
+fn choose_filters(fs: &mut FrameState, src: &Frame, base_q_idx: u8, effort: u8) -> Option<(Frame, Frame)> {
+    use super::cdef::{CdefParams, cdef_directions, cdef_dissim_change, cdef_frame};
+    use super::deblock::deblock_planes;
     use super::decoder::{build_deblock, coded_frame};
     if fs.hdr.coded_lossless || std::env::var_os("AV1_NOFILT").is_some() {
         return None;
@@ -835,39 +1024,72 @@ fn choose_filters(fs: &mut FrameState, src: &Frame, base_q_idx: u8) -> Option<(F
     cur0.width = fs.hdr.frame_width;
     cur0.height = fs.hdr.frame_height;
     let (params0, mi) = build_deblock(fs);
-    let deblocked_with = |levels: [u8; 4]| -> Frame {
-        let mut f = cur0.clone();
+    // The planes in `planes` deblocked at `levels`; the others are left as coded.
+    let deblocked_with = |levels: [u8; 4], planes: u8| -> Frame {
+        // Only the planes being filtered are copied; the others are never read.
+        let mut f = Frame {
+            planes: cur0
+                .planes
+                .iter()
+                .enumerate()
+                .map(|(i, pl)| if planes >> i & 1 == 1 { pl.clone() } else { Plane::new(0, 0) })
+                .collect(),
+            bit_depth: cur0.bit_depth,
+            sub_x: cur0.sub_x,
+            sub_y: cur0.sub_y,
+            width: cur0.width,
+            height: cur0.height,
+        };
         let mut p = params0.clone();
         p.filter_level = levels;
-        deblock_frame(&mut f, &p, &mi);
+        deblock_planes(&mut f, &p, &mi, planes);
         f
     };
-    let luma_level = search_level(|l| plane_sse(&deblocked_with([l, l, 0, 0]), src, 0));
+    let level_step = if effort <= FAST_SEARCH_MAX_EFFORT { 16 } else { 8 };
+    let luma_level = search_level(level_step, |l| plane_dissim(&deblocked_with([l, l, 0, 0], 1), src, 0));
     let mut levels = [luma_level, luma_level, 0, 0];
     if luma_level > 0 && np > 1 {
         for pl in 1..3 {
-            levels[1 + pl] = search_level(|l| {
+            levels[1 + pl] = search_level(level_step, |l| {
                 let mut lv = [luma_level, luma_level, 0, 0];
                 lv[1 + pl] = l;
-                plane_sse(&deblocked_with(lv), src, pl)
+                plane_dissim(&deblocked_with(lv, 1 << pl), src, pl)
             });
         }
     }
     fs.hdr.loop_filter.level = levels;
-    let deblocked = deblocked_with(levels);
+    let deblocked = deblocked_with(levels, 7);
 
     // CDEF: one strength set for the whole frame.
     let damping = (3 + (base_q_idx >> 6)).min(6);
     let skip: Vec<bool> = fs.skip.iter().map(|&s| s != 0).collect();
     let dirs = cdef_directions(&deblocked, &fs.cdef_idx, fs.cdef_stride, &skip, fs.mi_cols, fs.mi_rows);
+    // Below the top effort levels the candidates are compared on a fixed subset (a sixteenth, at most) of the 8x8 blocks
+    // of a picture with enough of them, and over fewer primary strengths: the choice rarely changes.
+    let cdef_sample =
+        if effort <= FAST_SEARCH_MAX_EFFORT { ((fs.mi_rows / 2) * (fs.mi_cols / 2) / 600).clamp(1, 16) } else { 1 };
     let cdef_cost = |y: (u8, u8), uv: (u8, u8), plane: usize| -> f64 {
         let p = CdefParams { damping, bits: 0, y_pri: [y.0; 8], y_sec: [y.1; 8], uv_pri: [uv.0; 8], uv_sec: [uv.1; 8] };
-        let mut out = deblocked.clone();
         let (cols, rows, stride) = (fs.mi_cols, fs.mi_rows, fs.cdef_stride);
-        cdef_frame_planes(&deblocked, &mut out, &p, &fs.cdef_idx, stride, &skip, cols, rows, 1 << plane, Some(&dirs));
-        plane_sse(&out, src, plane)
+        let (sx, sy) = if plane == 0 { (0, 0) } else { (src.sub_x as usize, src.sub_y as usize) };
+        let visible = ((src.width + sx) >> sx, (src.height + sy) >> sy);
+        cdef_dissim_change(
+            &deblocked,
+            &src.planes[plane],
+            visible,
+            &p,
+            &fs.cdef_idx,
+            stride,
+            &skip,
+            cols,
+            rows,
+            plane,
+            &dirs,
+            cdef_sample,
+        )
     };
-    let pris = [0u8, 1, 2, 3, 4, 6, 8, 11, 15];
+    let pris: &[u8] =
+        if effort <= FAST_SEARCH_MAX_EFFORT { &[0u8, 1, 3, 6, 11, 15] } else { &[0u8, 1, 2, 3, 4, 6, 8, 11, 15] };
     let secs = [0u8, 1, 2, 4];
     // Primary strength first (no secondary), then the secondary strength on top of the best primary.
     let climb = |cost: &(dyn Fn((u8, u8)) -> f64 + Sync)| -> (u8, u8) {
@@ -909,9 +1131,10 @@ fn choose_filters(fs: &mut FrameState, src: &Frame, base_q_idx: u8) -> Option<(F
     Some((deblocked, out))
 }
 
-/// Deblocking level minimising `cost`: a coarse parallel scan, then halving steps around the best.
-fn search_level(cost: impl Fn(u8) -> f64 + Sync) -> u8 {
-    let coarse: Vec<u8> = (0..=56).step_by(8).collect();
+/// Deblocking level minimising `cost`: a coarse parallel scan in steps of `coarse_step`, then halving steps around
+/// the best.
+fn search_level(coarse_step: usize, cost: impl Fn(u8) -> f64 + Sync) -> u8 {
+    let coarse: Vec<u8> = (0..=56).step_by(coarse_step).collect();
     let costs: Vec<f64> = coarse.par_iter().map(|&l| cost(l)).collect();
     let (mut level, mut best) = (0u8, f64::MAX);
     for (&l, &c) in coarse.iter().zip(&costs) {
@@ -919,7 +1142,8 @@ fn search_level(cost: impl Fn(u8) -> f64 + Sync) -> u8 {
             (level, best) = (l, c);
         }
     }
-    for step in [4i32, 2, 1] {
+    let mut step = coarse_step as i32 / 2;
+    while step >= 1 {
         let cands: Vec<u8> =
             [-step, step].iter().map(|d| (level as i32 + d).clamp(0, 63) as u8).filter(|&c| c != level).collect();
         let cs: Vec<f64> = cands.par_iter().map(|&l| cost(l)).collect();
@@ -928,14 +1152,20 @@ fn search_level(cost: impl Fn(u8) -> f64 + Sync) -> u8 {
                 (level, best) = (l, c);
             }
         }
+        step /= 2;
     }
     level
 }
 
 /// Tile columns / rows (as log2) for an image: about one tile per 400k pixels so that large pictures encode in
-/// parallel, never narrower than 256 pixels. Depends only on the picture size, so output is machine independent.
-fn tile_layout(w: usize, h: usize) -> (u32, u32) {
-    let n = (w * h / 400_000).clamp(1, 16);
+/// parallel, never narrower than 256 pixels. At the faster efforts a picture of 140k pixels or more gets at least two
+/// tiles, since tiles are what lets a picture use more than one core. Depends only on the picture size and effort,
+/// so output is machine independent.
+fn tile_layout(w: usize, h: usize, fast: bool) -> (u32, u32) {
+    let mut n = (w * h / 400_000).clamp(1, 16);
+    if fast {
+        n = n.max((w * h / 70_000).clamp(1, 2));
+    }
     let total = n.ilog2();
     let mut cols = 0;
     while cols < total.div_ceil(2) && (w >> (cols + 1)) >= 256 {

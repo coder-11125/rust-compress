@@ -148,7 +148,7 @@ fn repeated_content_is_coded_with_block_copy_and_is_smaller() {
     let img = repeated_tiles(768, 256);
     let frame = frame_of(&img);
     let params = EncodeParams { base_q_idx: 120, effort: 5, ..EncodeParams::default() };
-    let with = encode_picture(&frame, &color(), &params).unwrap();
+    let mut with = encode_picture(&frame, &color(), &params).unwrap();
     let without = encode_picture(&frame, &color(), &EncodeParams { intrabc: false, ..params.clone() }).unwrap();
     assert!(with.hdr.allow_intrabc, "the trial should keep intra block copy for this picture");
     assert!(!without.hdr.allow_intrabc);
@@ -162,7 +162,8 @@ fn repeated_content_is_coded_with_block_copy_and_is_smaller() {
     let mut stream = Vec::new();
     stream.extend_from_slice(&with.data);
     let d = decode(&stream).unwrap();
-    for (a, b) in d.frame.planes.iter().zip(&with.recon.planes) {
+    let recon = with.recon().unwrap().clone();
+    for (a, b) in d.frame.planes.iter().zip(&recon.planes) {
         assert_eq!((a.width, a.height), (b.width, b.height));
         for y in 0..a.height {
             assert_eq!(a.row(y), b.row(y), "row {y}");

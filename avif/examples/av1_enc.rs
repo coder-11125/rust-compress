@@ -71,12 +71,12 @@ fn main() {
     if std::env::var_os("AV1_FORCE_PALETTE").is_some() {
         p.palette_frame = true;
     }
-    let e = encode_picture(&frame, &color, &p).unwrap();
+    let mut e = encode_picture(&frame, &color, &p).unwrap();
     let mut obu = vec![0x12, 0x00];
     obu.extend_from_slice(&e.data);
     std::fs::write(&a[2], &obu).unwrap();
     let mut out = std::io::BufWriter::new(std::fs::File::create(&a[3]).unwrap());
-    for pl in &e.recon.planes {
+    for pl in &e.recon().unwrap().planes {
         for y in 0..pl.height {
             out.write_all(&pl.row(y).iter().map(|&v| v as u8).collect::<Vec<u8>>()).unwrap();
         }

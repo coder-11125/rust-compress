@@ -21,6 +21,77 @@ fn cdf_cost(cdf: &[u16], v: usize) -> u64 {
     prob_cost(cdf[v] as u32 - lo) as u64
 }
 
+/// Integral images of the source's luma gradient products: the dominant edge direction of any block, from which
+/// the cheap search picks the directional modes worth predicting.
+pub struct Orient {
+    stride: usize,
+    ixx: Vec<u64>,
+    iyy: Vec<u64>,
+    ixy: Vec<i64>,
+}
+
+impl Orient {
+    pub fn build(pl: &super::frame::Plane) -> Orient {
+        let (w, h) = (pl.width, pl.height);
+        let stride = w + 1;
+        let mut o = Orient {
+            stride,
+            ixx: vec![0; stride * (h + 1)],
+            iyy: vec![0; stride * (h + 1)],
+            ixy: vec![0; stride * (h + 1)],
+        };
+        let at = |x: usize, y: usize| i64::from(pl.data[y * pl.stride + x]);
+        for y in 0..h {
+            let (mut rxx, mut ryy, mut rxy) = (0u64, 0u64, 0i64);
+            for x in 0..w {
+                let gx = at((x + 1).min(w - 1), y) - at(x.saturating_sub(1), y);
+                let gy = at(x, (y + 1).min(h - 1)) - at(x, y.saturating_sub(1));
+                rxx += (gx * gx) as u64;
+                ryy += (gy * gy) as u64;
+                rxy += gx * gy;
+                let (i, up) = ((y + 1) * stride + x + 1, y * stride + x + 1);
+                o.ixx[i] = o.ixx[up] + rxx;
+                o.iyy[i] = o.iyy[up] + ryy;
+                o.ixy[i] = o.ixy[up] + rxy;
+            }
+        }
+        o
+    }
+
+    /// The two directional modes whose prediction direction is closest to the block's edge direction.
+    pub fn modes(&self, x: usize, y: usize, w: usize, h: usize) -> [u8; 2] {
+        let rows = self.ixx.len() / self.stride - 1;
+        let (x1, y1) = ((x + w).min(self.stride - 1), (y + h).min(rows));
+        let sum = |v: &[u64]| {
+            v[y1 * self.stride + x1] + v[y * self.stride + x] - v[y * self.stride + x1] - v[y1 * self.stride + x]
+        };
+        let (sxx, syy) = (sum(&self.ixx) as f64, sum(&self.iyy) as f64);
+        let sxy = (self.ixy[y1 * self.stride + x1] + self.ixy[y * self.stride + x]
+            - self.ixy[y * self.stride + x1]
+            - self.ixy[y1 * self.stride + x]) as f64;
+        // Gradient direction, then the direction of the edge across it, as the angle of the prediction.
+        let grad = 0.5 * (2.0 * sxy).atan2(sxx - syy).to_degrees();
+        let pred = (180.0 - (grad + 90.0)).rem_euclid(180.0);
+        const ANGLES: [(u8, f64); 8] = [
+            (V_PRED, 90.0),
+            (H_PRED, 0.0),
+            (D45_PRED, 45.0),
+            (D135_PRED, 135.0),
+            (D113_PRED, 113.0),
+            (D157_PRED, 157.0),
+            (D203_PRED, 23.0),
+            (D67_PRED, 67.0),
+        ];
+        let dist = |a: f64| {
+            let d = (a - pred).abs();
+            d.min(180.0 - d)
+        };
+        let mut sorted = ANGLES;
+        sorted.sort_by(|a, b| dist(a.1).total_cmp(&dist(b.1)));
+        [sorted[0].0, sorted[1].0]
+    }
+}
+
 const MODES: [u8; 13] = [
     DC_PRED,
     V_PRED,
@@ -190,6 +261,9 @@ impl<C: Coder> TileCoder<'_, C> {
     /// Choose and evaluate the best leaf block of the given size, intra or (in a frame that allows it) intra block
     /// copy. Returns its cost and syntax, with the frame buffer holding the block's reconstruction.
     pub(crate) fn eval_leaf(&mut self, r: usize, c: usize, bsize: u8) -> (f64, Blk) {
+        if self.proxy {
+            return self.eval_leaf_proxy(r, c, bsize);
+        }
         let ibc = self.eval_ibc(r, c, bsize);
         let inter = self.eval_inter(r, c, bsize);
         let (j, blk) = self.eval_leaf_intra(r, c, bsize);
@@ -267,6 +341,60 @@ impl<C: Coder> TileCoder<'_, C> {
     }
 
     /// Choose and evaluate the best intra leaf block of the given size. Returns its cost and syntax.
+    /// A cheap stand-in for `eval_leaf_intra` while the partition is being chosen: the one mode with the smallest
+    /// prediction error, analysed on luma with the DCT only, at the largest transform size. Chroma and the other
+    /// refinements are left to the full evaluation of the blocks that are kept.
+    /// The intra modes worth predicting for the luma area (x, y, w, h): all of them, or in the cheap search the
+    /// non-directional ones and the directional mode closest to the area's edge direction.
+    fn mode_list(&self, x: usize, y: usize, w: usize, h: usize) -> Vec<u8> {
+        match self.enc_src.as_ref().and_then(|e| e.orient.as_ref()) {
+            Some(o) => {
+                let mut v = vec![DC_PRED, SMOOTH_PRED, PAETH_PRED, SMOOTH_V_PRED, SMOOTH_H_PRED];
+                v.extend(o.modes(x, y, w, h));
+                v
+            }
+            None => MODES.to_vec(),
+        }
+    }
+
+    fn eval_leaf_proxy(&mut self, r: usize, c: usize, bsize: u8) -> (f64, Blk) {
+        let lambda = self.lambda();
+        let mut base = Blk { mi_row: r, mi_col: c, bsize, ref_frame: [INTRA_FRAME, NONE_FRAME], ..Default::default() };
+        self.set_block_geometry(&mut base);
+        let max_rect = MAX_TX_SIZE_RECT[bsize as usize];
+        base.tx_size = max_rect;
+        let (x, y) = (c * 4, r * 4);
+        let (txw, txh) = (TX_W[max_rect as usize] as usize, TX_H[max_rect as usize] as usize);
+        let edges = self.intra_edges(0, x, y, txw, txh, base.avail_l, base.avail_u, false, false);
+        let mut best = (u64::MAX, DC_PRED);
+        let mut blk = base;
+        let modes = self.mode_list(x, y, block_width(bsize), block_height(bsize));
+        for &mode in &modes {
+            self.predict_intra_edges(&blk, 0, x, y, txw, txh, blk.avail_l, blk.avail_u, mode, &edges);
+            best = best.min((self.sad_of(0, x, y, txw, txh), mode));
+        }
+        blk.y_mode = best.1;
+        if is_directional(best.1) && bsize >= BLOCK_8X8 {
+            // The angle that predicts best, so that the cheap evaluation sees what a directional block can do.
+            let mut ba = (u64::MAX, 0i8);
+            for d in -3i8..=3 {
+                blk.angle_y = d;
+                self.predict_intra_edges(&blk, 0, x, y, txw, txh, blk.avail_l, blk.avail_u, best.1, &edges);
+                ba = ba.min((self.sad_of(0, x, y, txw, txh), d));
+            }
+            blk.angle_y = ba.1;
+        }
+        self.full_tx = false;
+        self.keep_coefs = false;
+        let (log, dist, coef_bits) = self.analyze_planes(&mut blk, 1);
+        self.keep_coefs = true;
+        self.full_tx = true;
+        blk.skip = log.iter().all(|s| s.eob == 0);
+        let bits = coef_bits + self.mode_bits(&blk, blk.skip);
+        self.store_block_info(&blk);
+        (dist + lambda * bits as f64 / 256.0, blk)
+    }
+
     fn eval_leaf_intra(&mut self, r: usize, c: usize, bsize: u8) -> (f64, Blk) {
         let lambda = self.lambda();
         let mut base = Blk { mi_row: r, mi_col: c, bsize, ref_frame: [INTRA_FRAME, NONE_FRAME], ..Default::default() };
@@ -316,7 +444,8 @@ impl<C: Coder> TileCoder<'_, C> {
             }
         }
         // --- Full evaluation of the candidates (luma only), keeping the best. Mode decisions use DCT only.
-        self.full_tx = effort >= 8;
+        self.keep_coefs = false;
+        self.full_tx = effort >= 8 || self.enc_src.as_ref().is_some_and(|e| e.fast);
         let mut best: Option<(f64, Blk)> = None;
         for &(mode, angle) in &cands {
             let mut t = base.clone();
@@ -343,7 +472,7 @@ impl<C: Coder> TileCoder<'_, C> {
                 }
             }
         }
-        let (_, mut blk) = best.expect("at least one candidate");
+        let (best_j, mut blk) = best.expect("at least one candidate");
 
         // --- Transform size for the winner.
         if self.f.hdr.tx_mode_select && bsize > BLOCK_4X4 && !blk.lossless && effort >= 4 {
@@ -354,12 +483,17 @@ impl<C: Coder> TileCoder<'_, C> {
                 if depth > 0 {
                     t = SPLIT_TX_SIZE[t as usize];
                 }
-                let mut tb = blk.clone();
-                tb.tx_size = t;
-                let (log, dist, coef_bits) = self.analyze_planes(&mut tb, 1);
-                let skip = log.iter().all(|s| s.eob == 0);
-                let bits = coef_bits + self.mode_bits(&tb, skip);
-                let j = dist + lambda * bits as f64 / 256.0;
+                let j = if depth == 0 {
+                    // The winning candidate was analysed at exactly this size already.
+                    best_j
+                } else {
+                    let mut tb = blk.clone();
+                    tb.tx_size = t;
+                    let (log, dist, coef_bits) = self.analyze_planes(&mut tb, 1);
+                    let skip = log.iter().all(|s| s.eob == 0);
+                    let bits = coef_bits + self.mode_bits(&tb, skip);
+                    dist + lambda * bits as f64 / 256.0
+                };
                 if j < best_tx.0 {
                     best_tx = (j, t);
                 }
@@ -371,6 +505,7 @@ impl<C: Coder> TileCoder<'_, C> {
         }
 
         // --- Chroma.
+        self.full_tx = effort >= 8;
         if blk.has_chroma {
             let (sx, sy) = (self.f.sub_x, self.f.sub_y);
             let uv_tx = self.get_tx_size(&blk, 1);
@@ -450,6 +585,7 @@ impl<C: Coder> TileCoder<'_, C> {
         }
 
         // --- Final cost of the chosen configuration, with the complete transform-type search.
+        self.keep_coefs = true;
         self.full_tx = true;
         let (log, dist, coef_bits) = self.analyze_planes(&mut blk, 7);
         let skip = log.iter().all(|s| s.eob == 0);
@@ -657,6 +793,20 @@ impl<C: Coder> TileCoder<'_, C> {
 
     /// Reconstruct planned blocks into the frame buffer (so later predictions see them).
     pub(crate) fn apply_blocks(&mut self, blks: &[Blk]) {
+        if self.proxy {
+            // The partition search's cheap evaluation: luma only, DCT only.
+            self.full_tx = false;
+            self.keep_coefs = false;
+            for b in blks {
+                let mut t = b.clone();
+                self.set_block_geometry(&mut t);
+                self.analyze_planes(&mut t, 1);
+                self.store_block_info(&t);
+            }
+            self.keep_coefs = true;
+            self.full_tx = true;
+            return;
+        }
         let full = std::mem::replace(&mut self.full_tx, true);
         for b in blks {
             let mut t = b.clone();
@@ -673,7 +823,20 @@ impl<C: Coder> TileCoder<'_, C> {
         // The search records candidate palettes as neighbours for the blocks after them; the writing pass must see
         // only what was really written.
         let saved = self.save_palette_ctx(r, c, NUM_4X4_WIDE[bs as usize] as usize);
-        let node = self.search_node(r, c, bs);
+        let node = if self.enc_src.as_ref().is_some_and(|e| e.fast) {
+            // Choose the partition with cheap evaluations of every candidate block, then evaluate the blocks it
+            // keeps in full.
+            self.proxy = true;
+            let mut node = self.search_node(r, c, bs);
+            self.proxy = false;
+            self.clear_planned(r, c, NUM_4X4_WIDE[bs as usize] as usize);
+            for b in node.blks.iter_mut() {
+                *b = self.eval_leaf(b.mi_row, b.mi_col, b.bsize).1;
+            }
+            node
+        } else {
+            self.search_node(r, c, bs)
+        };
         self.restore_palette_ctx(saved);
         // The traversal writes the blocks in order and sees only what precedes each of them.
         self.clear_planned(r, c, NUM_4X4_WIDE[bs as usize] as usize);

@@ -49,7 +49,7 @@ fn stream_of(
     still: bool,
     perceptual: bool,
     reference: Option<&Arc<Frame>>,
-) -> Result<(Av1Stream, Arc<Frame>)> {
+) -> Result<(Av1Stream, Option<Arc<Frame>>)> {
     let params = EncodeParams {
         base_q_idx: qidx,
         effort,
@@ -73,7 +73,7 @@ fn stream_of(
         initial_presentation_delay_minus_one: None,
         config_obus: Vec::new(),
     };
-    Ok((Av1Stream { data: e.data, config }, Arc::new(e.recon)))
+    Ok((Av1Stream { data: e.data, config }, e.recon.map(Arc::new)))
 }
 
 fn color_config(mono: bool, sub: u8, bit_depth: u8) -> ColorConfig {
@@ -153,7 +153,8 @@ fn planes_of(src: &Image, bd: u8, full_chroma: bool) -> Planes {
 struct Coded {
     color: Av1Stream,
     alpha: Option<Av1Stream>,
-    color_recon: Arc<Frame>,
+    /// Kept for key and inter frames of an animation (the next frame predicts from it); not built for a still.
+    color_recon: Option<Arc<Frame>>,
     alpha_recon: Option<Arc<Frame>>,
 }
 
@@ -171,7 +172,7 @@ fn streams_of(
         Some(a) => {
             let aref = reference.and_then(|r| r.1);
             let (s, r) = stream_of(a, &p.alpha_cfg, qidx.saturating_sub(qidx / 8).max(4), effort, still, false, aref)?;
-            (Some(s), Some(r))
+            (Some(s), r)
         }
         None => (None, None),
     };
@@ -257,6 +258,11 @@ pub fn encode_animation(anim: &Animation, opts: &EncodeOptions) -> Result<Vec<u8
                 }
             }
         };
+        let color_recon = coded
+            .0
+            .color_recon
+            .clone()
+            .ok_or_else(|| Error::invalid("an animation frame without its reconstruction"))?;
         if let Some(dec) = verify.as_mut() {
             // Debug aid (AV1_VERIFY): the decoder must reproduce the encoder's reconstruction exactly.
             let got = dec.decode_temporal_unit(&coded.0.color.data)?;
@@ -264,7 +270,7 @@ pub fn encode_animation(anim: &Animation, opts: &EncodeOptions) -> Result<Vec<u8
                 d.frame
                     .planes
                     .iter()
-                    .zip(&coded.0.color_recon.planes)
+                    .zip(&color_recon.planes)
                     .all(|(a, b)| (0..a.height).all(|y| a.row(y) == &b.row(y)[..a.width]))
             });
             eprintln!(
@@ -274,7 +280,7 @@ pub fn encode_animation(anim: &Animation, opts: &EncodeOptions) -> Result<Vec<u8
                 coded.0.color.data.len()
             );
             if !same && let Some(d) = got.first() {
-                'find: for (pi, (a, b)) in d.frame.planes.iter().zip(&coded.0.color_recon.planes).enumerate() {
+                'find: for (pi, (a, b)) in d.frame.planes.iter().zip(&color_recon.planes).enumerate() {
                     for y in 0..a.height {
                         for x in 0..a.width {
                             if a.at(x, y) != b.at(x, y) {
@@ -290,7 +296,7 @@ pub fn encode_animation(anim: &Animation, opts: &EncodeOptions) -> Result<Vec<u8
                 }
             }
         }
-        prev = Some((coded.0.color_recon.clone(), coded.0.alpha_recon.clone()));
+        prev = Some((color_recon, coded.0.alpha_recon.clone()));
         codeds.push(coded);
     }
     let sync: Vec<bool> = codeds.iter().map(|c| c.1).collect();

@@ -70,11 +70,12 @@ fuzz_target!(|data: &[u8]| {
         palette_frame: true,
         ..EncodeParams::default()
     };
-    let Ok(enc) = encode_picture(&frame, &color, &params) else { return };
+    let Ok(mut enc) = encode_picture(&frame, &color, &params) else { return };
     let mut stream = vec![0x12, 0x00];
     stream.extend_from_slice(&enc.data);
     let dec = decode(&stream).expect("the encoder's own stream must decode");
-    for (p, q) in dec.frame.planes.iter().zip(&enc.recon.planes) {
+    let recon = enc.recon().expect("the reconstruction of a picture that encoded");
+    for (p, q) in dec.frame.planes.iter().zip(&recon.planes) {
         for y in 0..p.height.min(q.height) {
             assert_eq!(p.row(y), q.row(y), "decoder and encoder disagree on row {y}");
         }

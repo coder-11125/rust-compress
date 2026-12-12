@@ -235,11 +235,14 @@ pub struct CoefBlock {
     pub quant: [i32; 1024],
     pub eob: usize,
     pub tx_type: u8,
+    /// Scratch for `code_txb`: the levels coded so far, which give the contexts of the next. Only the part a
+    /// transform block needs is cleared before use.
+    levels: [u8; 36 * 36],
 }
 
 impl Default for CoefBlock {
     fn default() -> Self {
-        CoefBlock { quant: [0; 1024], eob: 0, tx_type: 0 }
+        CoefBlock { quant: [0; 1024], eob: 0, tx_type: 0, levels: [0; 36 * 36] }
     }
 }
 
@@ -316,6 +319,12 @@ pub struct TileCoder<'a, C: Coder> {
     pub an_planes: u8,
     /// Whether the transform-type search tries every candidate type (off while ranking modes: DCT only).
     pub full_tx: bool,
+    /// Encoder analysis: whether the coefficients of a transform block are kept (the search only needs the final ones).
+    pub keep_coefs: bool,
+    /// Reusable buffer of `dequant_block`.
+    pub dq_buf: Vec<i32>,
+    /// Encoder: the partition search is evaluating leaves cheaply (best mode, luma, DCT only).
+    pub proxy: bool,
     /// Encoder: the displacement vector of the most recently planned block copy block.
     pub last_dv: [i32; 2],
     /// Coefficients still to be applied from a block's `pre` list while analysing it.
@@ -324,6 +333,8 @@ pub struct TileCoder<'a, C: Coder> {
     pub an_bits: u64,
     /// Encoder: reusable buffers of the transform block analysis (residual, coefficients, best quantized levels).
     pub an_scratch: [Vec<i32>; 3],
+    /// Quantized-coefficient scratch of `analyze_tx`, kept between calls so that it is not cleared every time.
+    pub an_cb: Option<Box<CoefBlock>>,
 }
 
 impl<'a, C: Coder> TileCoder<'a, C> {
@@ -389,11 +400,15 @@ impl<'a, C: Coder> TileCoder<'a, C> {
             dbg_snap: None,
             an_planes: 7,
             full_tx: true,
+            keep_coefs: true,
+            dq_buf: Vec::new(),
+            proxy: false,
             last_dv: [0, 0],
             pre_coefs: Default::default(),
             an_dist: 0.0,
             an_bits: 0,
             an_scratch: Default::default(),
+            an_cb: None,
         }
         .with_planes(np)
     }
@@ -2492,14 +2507,17 @@ impl<C: Coder> TileCoder<'_, C> {
 
     /// Dequantize `quant` (specification raster order) for a transform block, returning the coefficient array in
     /// the layout the inverse transform expects and the number of non-zero rows and columns.
-    pub(crate) fn dequant_block(
+    /// The dequantized coefficients of a block, into a caller's buffer (resized and zeroed here), with the number of
+    /// rows and columns that hold nonzero values.
+    pub(crate) fn dequant_into(
         &self,
         b: &Blk,
         plane: usize,
         tx_sz: u8,
         tx_type: u8,
         quant: &[i32],
-    ) -> (Vec<i32>, usize, usize) {
+        coefs: &mut Vec<i32>,
+    ) -> (usize, usize) {
         let tw = TX_W[tx_sz as usize] as usize;
         let th = TX_H[tx_sz as usize] as usize;
         let cw = tw.min(32);
@@ -2509,11 +2527,16 @@ impl<C: Coder> TileCoder<'_, C> {
         let bit_depth = self.f.seq.color.bit_depth as i32;
         let (dc_q, ac_q) = self.quant_steps(b, plane);
         let limit = 1i64 << (7 + bit_depth);
-        let mut coefs = vec![0i32; tw * th];
+        coefs.clear();
+        coefs.resize(tw * th, 0);
         let qm = self.quant_matrix(b, plane, tx_sz, tx_type);
         let mut nz_rows = 0;
         let mut nz_cols = 0;
         for i in 0..ch {
+            // Most rows of most blocks are empty.
+            if quant[i * cw..(i + 1) * cw].iter().all(|&q| q == 0) {
+                continue;
+            }
             for j in 0..cw {
                 let pos = i * cw + j;
                 let q = quant[pos];
@@ -2533,7 +2556,7 @@ impl<C: Coder> TileCoder<'_, C> {
                 nz_cols = nz_cols.max(j + 1);
             }
         }
-        (coefs, nz_rows, nz_cols)
+        (nz_rows, nz_cols)
     }
 
     pub(crate) fn reconstruct(&mut self, b: &Blk, plane: usize, start_x: usize, start_y: usize, tx_sz: u8) {
@@ -2541,7 +2564,8 @@ impl<C: Coder> TileCoder<'_, C> {
         let th = TX_H[tx_sz as usize] as usize;
         let (cw, ch) = (tw.min(32), th.min(32));
         let bit_depth = self.f.seq.color.bit_depth;
-        let (mut coefs, nz_rows, nz_cols) = self.dequant_block(b, plane, tx_sz, self.cb.tx_type, &self.cb.quant);
+        let mut coefs = std::mem::take(&mut self.dq_buf);
+        let (nz_rows, nz_cols) = self.dequant_into(b, plane, tx_sz, self.cb.tx_type, &self.cb.quant, &mut coefs);
         let stride = self.f.planes[plane].stride;
         let dst = &mut self.f.planes[plane].data[start_y * stride + start_x..];
         itx::inverse_transform_add(
@@ -2555,6 +2579,7 @@ impl<C: Coder> TileCoder<'_, C> {
             dst,
             stride,
         );
+        self.dq_buf = coefs;
         // Reset the quantized coefficients for the next block.
         for pos in 0..cw * ch {
             self.cb.quant[pos] = 0;
@@ -2670,15 +2695,15 @@ pub(crate) fn code_txb<K: Coder>(k: &mut K, cdf: &mut Cdfs, s: &TxbSetup, cb: &m
         }
 
         // Levels, in reverse scan order.
-        let stride = 36usize;
-        let mut levels_buf = [0u8; 36 * 36];
-        let levels = &mut levels_buf[..stride * (ch + 4)];
-        let want_abs = |pos: usize, q: &CoefBlock| q.quant[pos].unsigned_abs();
+        // Contexts look up to four samples right of and below a position, so the levels carry that much padding.
+        let stride = cw + 4;
+        let levels = &mut cb.levels[..stride * (ch + 4)];
+        levels.fill(0);
         for c in (0..eob).rev() {
             let pos = scan[c] as usize;
             let row = pos >> bwl;
             let col = pos & (cw - 1);
-            let want_level = if K::DECODING { 0 } else { want_abs(pos, cb).min(15) as usize };
+            let want_level = if K::DECODING { 0 } else { cb.quant[pos].unsigned_abs().min(15) as usize };
             let mut level;
             if c == eob - 1 {
                 let ctx = if c == 0 {

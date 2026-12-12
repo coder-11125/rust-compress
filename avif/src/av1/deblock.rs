@@ -173,6 +173,12 @@ enum Length {
 /// `mi_rows * 4` luma samples, the planes' coded area); `frame.width` / `frame.height` (the visible size) bound which
 /// edges are filtered: an edge starting at or beyond the visible area is left alone, exactly as in the spec.
 pub fn deblock_frame(frame: &mut Frame, p: &DeblockParams, mi: &DeblockMi) {
+    deblock_planes(frame, p, mi, 7);
+}
+
+/// `deblock_frame` for the planes in the bit mask `planes` only (bit i = plane i); the others are left as they are.
+/// Planes are filtered independently of one another.
+pub fn deblock_planes(frame: &mut Frame, p: &DeblockParams, mi: &DeblockMi, planes: u8) {
     if p.filter_level[0] == 0 && p.filter_level[1] == 0 {
         return;
     }
@@ -181,7 +187,7 @@ pub fn deblock_frame(frame: &mut Frame, p: &DeblockParams, mi: &DeblockMi) {
     let bit_depth = frame.bit_depth as u32;
     let sharp = SharpnessLut::new(p.sharpness);
     for (plane_idx, plane) in frame.planes.iter_mut().enumerate() {
-        if plane_idx > 0 && p.filter_level[plane_idx + 1] == 0 {
+        if planes >> plane_idx & 1 == 0 || (plane_idx > 0 && p.filter_level[plane_idx + 1] == 0) {
             continue;
         }
         let (sx, sy) = if plane_idx == 0 { (0, 0) } else { (frame_sx, frame_sy) };

@@ -311,7 +311,7 @@ pub fn search_plane(
     let ctx = PlaneCtx { cdef, deblocked, plane_w, plane_h, bit_depth };
     let (shape, units) = gather_units(&ctx, unit_size, sub_y);
     let all_sets: Vec<usize> = (0..16).collect();
-    let few_sets: Vec<usize> = vec![0, 3, 6, 10, 14];
+    let few_sets: Vec<usize> = vec![6];
     let sets = if effort >= 8 { &all_sets } else { &few_sets };
     // (error without filter, wiener (taps, error), sgr (set, weights, error)) per unit.
     let evals: Vec<UnitEval> = units
